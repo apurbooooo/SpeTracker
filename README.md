@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # SpeTracker
 
 SpeTracker is a polished frontend-only teleprompter prototype for presenters who want to keep their place without losing their voice. The interface moves between a warm editorial marketing page and a deep charcoal presentation workspace with mint spoken states, a lime current-word cue, and a clearly labeled local demo mode.
@@ -42,3 +43,6 @@ The visual language is an “Editorial Instrument”: Swiss editorial typography
 ## Future integration seam
 
 A future speech provider can replace the deterministic functions in `src/lib/demoEngine.ts` with an alignment stream while keeping the current `WordState` vocabulary (`spoken`, `current`, `upcoming`, `skipped`) and the Presentation Studio UI contract intact.
+=======
+# SpTracker
+>>>>>>> origin/main
