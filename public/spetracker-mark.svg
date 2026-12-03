@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="SpeTracker mark">
+  <rect width="128" height="128" rx="35" fill="#111313"/>
+  <path d="M37 31h39c12 0 21 9 21 21v11c0 12-9 21-21 21H59l-17 14V84h-5c-9 0-16-7-16-16V47c0-9 7-16 16-16Z" fill="none" stroke="#F5F5EF" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M59 47v25" stroke="#F5F5EF" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="83" cy="39" r="7" fill="#D6F45B"/>
+</svg>

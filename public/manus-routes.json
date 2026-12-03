@@ -1,0 +1,11 @@
+{
+  "routes": [
+    { "path": "/", "title": "SpeTracker — Home" },
+    { "path": "/dashboard", "title": "SpeTracker — Dashboard" },
+    { "path": "/editor", "title": "SpeTracker — Script editor" },
+    { "path": "/studio", "title": "SpeTracker — Presentation studio" },
+    { "path": "/summary", "title": "SpeTracker — Session summary" },
+    { "path": "/settings", "title": "SpeTracker — Settings" },
+    { "path": "/about", "title": "SpeTracker — About" }
+  ]
+}
