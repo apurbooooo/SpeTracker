@@ -93,3 +93,73 @@ test('preserves the first buffered event when receive sequences collide', () => 
   assert.deepEqual(drained.emitted.map((item) => item.text), ['one', 'first buffered'])
   assert.equal(lifecycle.snapshot().segments.some((item) => item.text === 'conflicting buffered'), false)
 })
+
+test('advances past rejected sequenced events and continues the stream', () => {
+  const stale = new TranscriptLifecycle('session-1')
+  stale.ingest(event({ revision: 2, text: 'newer' }))
+  const staleUpdate = stale.ingest(event({ revision: 1, text: 'older', receiveSequence: 0 }))
+  assert.equal(staleUpdate.reason, 'stale-revision')
+  assert.deepEqual(staleUpdate.rejectedBuffered.map((item) => item.reason), ['stale-revision'])
+  assert.equal(staleUpdate.snapshot.expectedReceiveSequence, 1)
+  assert.deepEqual(stale.ingest(event({ segmentId: 'next', receiveSequence: 1, text: 'continues' })).emitted.map((item) => item.text), ['continues'])
+
+  const sealed = new TranscriptLifecycle('session-1')
+  sealed.ingest(event({ kind: 'final', text: 'sealed', receiveSequence: 0 }))
+  const sealedUpdate = sealed.ingest(event({ kind: 'interim', revision: 1, text: 'late', receiveSequence: 1 }))
+  assert.equal(sealedUpdate.reason, 'sealed-segment')
+  assert.deepEqual(sealedUpdate.rejectedBuffered.map((item) => item.reason), ['sealed-segment'])
+  assert.equal(sealedUpdate.snapshot.expectedReceiveSequence, 2)
+  assert.deepEqual(sealed.ingest(event({ segmentId: 'next', receiveSequence: 2, text: 'continues' })).emitted.map((item) => item.text), ['continues'])
+})
+
+test('handles duplicate and conflicting events at the expected sequence without gaps', () => {
+  const duplicate = new TranscriptLifecycle('session-1')
+  duplicate.ingest(event({ receiveSequence: 0, text: 'first' }))
+  assert.equal(duplicate.ingest(event({ receiveSequence: 0, text: 'first' })).reason, 'duplicate-event')
+  assert.deepEqual(duplicate.ingest(event({ segmentId: 'next', receiveSequence: 1, text: 'second' })).emitted.map((item) => item.text), ['second'])
+
+  const conflict = new TranscriptLifecycle('session-1')
+  conflict.ingest(event({ text: 'original' }))
+  const rejected = conflict.ingest(event({ text: 'different', receiveSequence: 0 }))
+  assert.equal(rejected.reason, 'revision-conflict')
+  assert.equal(rejected.snapshot.expectedReceiveSequence, 1)
+  assert.deepEqual(conflict.ingest(event({ segmentId: 'next', receiveSequence: 1, text: 'second' })).emitted.map((item) => item.text), ['second'])
+})
+
+test('defines same-revision transitions without allowing conflicting content', () => {
+  const lifecycle = new TranscriptLifecycle('session-1')
+  assert.equal(lifecycle.ingest(event({ text: 'same' })).accepted, true)
+  assert.equal(lifecycle.ingest(event({ kind: 'final', text: 'same' })).accepted, true)
+  assert.equal(lifecycle.ingest(event({ revision: 0, kind: 'interim', text: 'different' })).reason, 'sealed-segment')
+
+  const conflict = new TranscriptLifecycle('session-1')
+  conflict.ingest(event({ text: 'first' }))
+  assert.equal(conflict.ingest(event({ text: 'other' })).reason, 'revision-conflict')
+})
+
+test('freezes lifecycle arrays, tuples, events, and rejection diagnostics', () => {
+  const lifecycle = new TranscriptLifecycle('session-1')
+  const buffered = lifecycle.ingest(event({ segmentId: 'buffered', receiveSequence: 2, text: 'buffered' }))
+  assert.ok(Object.isFrozen(buffered.sequenceGap))
+  assert.ok(Object.isFrozen(buffered.emitted))
+  assert.ok(Object.isFrozen(buffered.rejectedBuffered))
+  assert.throws(() => { buffered.sequenceGap[0] = 99 })
+  assert.throws(() => { buffered.emitted.push(event()) })
+
+  lifecycle.ingest(event({ segmentId: 's0', receiveSequence: 0, text: 'zero' }))
+  const drained = lifecycle.ingest(event({ segmentId: 's1', receiveSequence: 1, text: 'one' }))
+  assert.ok(Object.isFrozen(drained.emitted))
+  assert.ok(Object.isFrozen(drained.snapshot.segments))
+  assert.ok(Object.isFrozen(drained.snapshot.segments[0]))
+  assert.throws(() => { drained.emitted[0].text = 'mutated' })
+  assert.throws(() => { drained.snapshot.segments.push(event()) })
+
+  const sealed = new TranscriptLifecycle('session-1')
+  sealed.ingest(event({ segmentId: 'sealed', kind: 'final', receiveSequence: 2, text: 'final' }))
+  sealed.ingest(event({ segmentId: 'sealed', revision: 1, kind: 'interim', receiveSequence: 3, text: 'late' }))
+  sealed.ingest(event({ segmentId: 's0', receiveSequence: 0, text: 'zero' }))
+  const rejection = sealed.ingest(event({ segmentId: 's1', receiveSequence: 1, text: 'one' }))
+  assert.ok(Object.isFrozen(rejection.rejectedBuffered))
+  assert.ok(Object.isFrozen(rejection.rejectedBuffered[0]))
+  assert.throws(() => { rejection.rejectedBuffered[0].reason = 'stale-revision' })
+})

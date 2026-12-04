@@ -50,6 +50,28 @@ test('removes a confirmed skip when the skipped token is later spoken', () => {
   assert.equal(recovered.status, 'tracking')
 })
 
+test('does not recover a confirmed skip from substitution evidence', () => {
+  const engine = engineFor('one two three')
+  engine.ingest(event('one', { segmentId: 's1' }))
+  const skipped = engine.ingest(event('one three', { segmentId: 's2' }))
+  assert.deepEqual(skipped.confirmedSkips, [1])
+  const substitution = engine.ingest(event('too', { segmentId: 's3' }))
+  assert.deepEqual(substitution.confirmedSkips, [1])
+  assert.equal(substitution.committedCursor, 3)
+})
+
+test('does not recover skips or commit an ambiguous repeated-word final', () => {
+  const engine = engineFor('one go go four')
+  engine.ingest(event('one', { segmentId: 's1' }))
+  const skipped = engine.ingest(event('one four', { segmentId: 's2' }))
+  assert.deepEqual(skipped.confirmedSkips, [1, 2])
+  const ambiguous = engine.ingest(event('go', { segmentId: 's3' }))
+  assert.equal(ambiguous.diagnostics.ambiguous, true)
+  assert.deepEqual(ambiguous.confirmedSkips, [1, 2])
+  assert.equal(ambiguous.committedCursor, 4)
+  assert.equal(ambiguous.status, 'low-confidence')
+})
+
 test('ignores interim cursor reversal but permits strong final backward resynchronization', () => {
   const engine = engineFor('one two three four')
   engine.ingest(event('one two three four', { segmentId: 's1' }))

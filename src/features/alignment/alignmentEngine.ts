@@ -50,14 +50,14 @@ export class AdaptiveAlignmentEngine {
 
   ingest(input: unknown): AlignmentState {
     const update = this.lifecycle.ingest(input)
-    if (!update.accepted && update.reason !== 'duplicate-event') {
+    for (const event of update.emitted) this.processEvent(event)
+    if (!update.accepted && update.reason !== 'duplicate-event' && update.emitted.length === 0) {
       this.state = freeze({ ...this.state, status: 'low-confidence', diagnostics: {
         ...this.state.diagnostics,
         message: `Transcript event rejected: ${update.reason}`,
       } })
       return this.state
     }
-    for (const event of update.emitted) this.processEvent(event)
     return this.state
   }
 
@@ -83,10 +83,12 @@ export class AdaptiveAlignmentEngine {
     const combinedConfidence = match.confidence * recognitionConfidence
     const previous = this.state
     const hasEvidence = match.evidence.length > 0
-    const matchedScriptIndices = new Set(match.evidence.map((item) => item.scriptTokenIndex))
+    const exactScriptIndices = new Set(match.evidence
+      .filter((item) => item.operation === 'match')
+      .map((item) => item.scriptTokenIndex))
     const forwardGap = hasEvidence && match.suggestedCursor > previous.committedCursor
       ? Array.from({ length: match.suggestedCursor - previous.committedCursor }, (_, index) => previous.committedCursor + index)
-        .filter((index) => !matchedScriptIndices.has(index))
+        .filter((index) => !exactScriptIndices.has(index))
       : []
     const pendingSkips = event.kind === 'interim' ? forwardGap : []
     const ignoredInterimReversal = event.kind === 'interim' && match.suggestedCursor < previous.committedCursor
@@ -95,8 +97,8 @@ export class AdaptiveAlignmentEngine {
     let status: AlignmentState['status'] = event.kind === 'interim' ? 'revising' : 'tracking'
     let confirmedSkips = [...previous.confirmedSkips]
     let message = event.kind === 'interim' ? 'Interim recognition is tentative' : 'Final transcript aligned'
-    const recoveredSkips = event.kind === 'final' && combinedConfidence >= this.options.commitConfidence
-      ? confirmedSkips.filter((index) => matchedScriptIndices.has(index))
+    const recoveredSkips = event.kind === 'final' && !match.ambiguous && combinedConfidence >= this.options.commitConfidence
+      ? confirmedSkips.filter((index) => exactScriptIndices.has(index))
       : []
 
     if (event.kind === 'interim') {
@@ -110,6 +112,10 @@ export class AdaptiveAlignmentEngine {
         status = 'low-confidence'
         message = 'Interim recognition below confidence gate'
       }
+    } else if (match.ambiguous) {
+      status = 'low-confidence'
+      tentativeCursor = previous.tentativeCursor
+      message = 'Final transcript was ambiguous and was not committed'
     } else if (combinedConfidence >= this.options.commitConfidence && hasEvidence) {
       if (recoveredSkips.length > 0) {
         confirmedSkips = confirmedSkips.filter((index) => !recoveredSkips.includes(index))

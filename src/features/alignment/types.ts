@@ -57,6 +57,7 @@ export type TranscriptRejectionReason =
   | 'session-mismatch'
   | 'duplicate-event'
   | 'sequence-collision'
+  | 'revision-conflict'
   | 'stale-revision'
   | 'sealed-segment'
   | 'sequence-regression'
@@ -74,7 +75,7 @@ export interface TranscriptBufferedRejection {
   readonly receiveSequence: number
   readonly segmentId: string
   readonly revision: number
-  readonly reason: 'stale-revision' | 'sealed-segment'
+  readonly reason: 'stale-revision' | 'sealed-segment' | 'revision-conflict'
 }
 
 export interface TranscriptSegment {

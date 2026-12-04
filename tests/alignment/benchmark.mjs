@@ -8,7 +8,7 @@ const { TranscriptLifecycle, matchTranscript, prepareScript } = await import(`da
 const scriptText = Array.from({ length: 5000 }, (_, index) => `word${index}`).join(' ')
 const document = prepareScript('benchmark-script', 'revision-1', scriptText)
 const transcriptText = 'word2500 word2501 word2502 word2503'
-const sizes = [100, 1000, 10000]
+const sizes = [100, 1000, 10000, 50000]
 
 function percentile(values, fraction) {
   const sorted = [...values].sort((a, b) => a - b)
