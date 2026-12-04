@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AdaptiveAlignmentEngine, prepareScript } from '../alignment'
-import type { AlignmentState } from '../alignment'
+import type { AlignmentState, ScriptDocument } from '../alignment'
 import { BrowserSpeechProvider, TranscriptAdapter } from '../speech/speechProvider'
 import type { SpeechProvider, SpeechProviderError, SpeechProviderStatus } from '../speech/types'
 
@@ -14,60 +14,175 @@ export type PresentationSessionSnapshot = {
   readonly elapsedSeconds: number
 }
 
+const STOP_GRACE_MS = 1000
+
 export class PresentationSessionController {
+  readonly document: ScriptDocument
   readonly engine: AdaptiveAlignmentEngine
   readonly adapter: TranscriptAdapter
   private snapshotValue: PresentationSessionSnapshot
   private readonly listeners = new Set<() => void>()
-  private timer: number | null = null
-  private paused = false
+  private timer: ReturnType<typeof setInterval> | null = null
+  private stopDeadline: ReturnType<typeof setTimeout> | null = null
+  private generation = 0
+  private disposed = false
+  private activeSince: number | null = null
+  private accumulatedMs = 0
+  private preserveOnStart = false
 
-  constructor(private readonly text: string, private readonly sessionId: string, private readonly provider: SpeechProvider = new BrowserSpeechProvider()) {
-    const document = prepareScript(`script-${sessionId}`, `revision-${sessionId}`, text)
-    this.engine = new AdaptiveAlignmentEngine(document, sessionId)
+  constructor(text: string, private readonly sessionId: string, private readonly provider: SpeechProvider = new BrowserSpeechProvider()) {
+    this.document = prepareScript(`script-${sessionId}`, `revision-${sessionId}`, text)
+    this.engine = new AdaptiveAlignmentEngine(this.document, sessionId)
     this.adapter = new TranscriptAdapter(sessionId)
     this.snapshotValue = { status: provider.support.supported ? 'idle' : 'unsupported', providerStatus: 'idle', error: provider.support.supported ? null : { code: 'unsupported', message: provider.support.reason ?? 'Speech recognition is unsupported.', recoverable: false }, alignment: this.engine.currentState, startedAt: null, elapsedSeconds: 0 }
   }
 
   get snapshot(): PresentationSessionSnapshot { return this.snapshotValue }
-  subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener) }
+  get supported(): boolean { return this.provider.support.supported }
+  subscribe(listener: () => void): () => void {
+    // React StrictMode replays effect cleanup and setup with the same controller.
+    if (this.disposed) { this.disposed = false; this.reset() }
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
   async start(): Promise<void> {
-    if (this.snapshotValue.status === 'listening' || this.snapshotValue.status === 'starting') return
-    this.paused = false
+    if (!this.supported || this.disposed || this.snapshotValue.status === 'starting' || this.snapshotValue.status === 'listening') return
+    if (this.snapshotValue.status === 'paused') { await this.resume(); return }
+    this.invalidateRun()
+    if (!this.preserveOnStart) {
+      this.engine.reset()
+      this.adapter.reset()
+      this.accumulatedMs = 0
+      this.update({ elapsedSeconds: 0, startedAt: null })
+    }
+    this.preserveOnStart = false
+    await this.beginRun()
+  }
+
+  pause(): void {
+    if (this.snapshotValue.status !== 'listening') return
+    this.stopTimer()
+    this.update({ status: 'paused' })
+    this.provider.stop() // Late final results remain eligible until onend.
+  }
+
+  async resume(): Promise<void> {
+    if (this.snapshotValue.status !== 'paused' || this.disposed) return
+    this.invalidateRun()
+    await this.beginRun()
+  }
+
+  stop(): void {
+    if (!this.supported || this.disposed || this.snapshotValue.status === 'unsupported') return
+    if (this.snapshotValue.status === 'stopped' || this.snapshotValue.status === 'idle') return
+    this.preserveOnStart = false
+    this.stopTimer()
+    if (this.snapshotValue.status === 'paused' || this.snapshotValue.status === 'error') {
+      this.invalidateRun()
+      this.update({ status: 'stopped', providerStatus: 'stopped' })
+      return
+    }
+    if (this.snapshotValue.status === 'stopping') return
+    this.update({ status: 'stopping', providerStatus: 'stopping' })
+    this.provider.stop()
+    if (this.snapshot.status !== 'stopping') return
+    this.stopDeadline = setTimeout(() => {
+      if (this.snapshotValue.status !== 'stopping') return
+      this.invalidateRun()
+      this.update({ status: 'stopped', providerStatus: 'stopped' })
+    }, STOP_GRACE_MS)
+  }
+
+  reset(): void {
+    if (this.disposed) return
+    this.invalidateRun()
     this.engine.reset()
     this.adapter.reset()
-    this.update({ status: 'starting', error: null, startedAt: Date.now(), elapsedSeconds: 0 })
+    this.accumulatedMs = 0
+    this.preserveOnStart = false
+    this.update({ status: this.supported ? 'idle' : 'unsupported', providerStatus: 'idle', elapsedSeconds: 0, startedAt: null, error: null })
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.invalidateRun()
+    this.listeners.clear()
+  }
+
+  private async beginRun(): Promise<void> {
+    const generation = ++this.generation
+    const current = () => !this.disposed && this.generation === generation
+    this.update({ status: 'starting', providerStatus: 'starting', error: null })
     try {
       await this.provider.start({
-        onResult: (raw) => { const event = this.adapter.adapt(raw); if (!event) return; this.engine.ingest(event); this.emit() },
-        onStatus: (status) => { this.update({ providerStatus: status, status: status === 'listening' ? 'listening' : status === 'stopping' ? 'stopping' : this.snapshotValue.status }) },
-        onError: (error) => { this.update({ status: error.code === 'unsupported' ? 'unsupported' : 'error', error }) },
-        onEnd: () => { if (!this.paused && this.snapshotValue.status === 'listening') this.update({ status: 'stopped', providerStatus: 'stopped' }) },
+        onResult: (raw) => {
+          if (!current()) return
+          const event = this.adapter.adapt(raw)
+          if (!event) return
+          this.engine.ingest(event)
+          this.update({})
+        },
+        onStatus: (status) => {
+          if (!current()) return
+          if (status === 'listening' && this.snapshotValue.status === 'starting') {
+            if (this.snapshotValue.startedAt === null) this.update({ startedAt: Date.now() })
+            this.activeSince = Date.now()
+            this.startTimer()
+            this.update({ status: 'listening', providerStatus: status })
+          } else this.update({ providerStatus: status })
+        },
+        onError: (error) => {
+          if (!current()) return
+          this.stopTimer()
+          this.preserveOnStart = error.recoverable
+          this.invalidateRun()
+          this.update({ status: error.code === 'unsupported' ? 'unsupported' : 'error', providerStatus: 'error', error })
+        },
+        onEnd: () => {
+          if (!current()) return
+          this.stopTimer()
+          const previous = this.snapshotValue.status
+          this.preserveOnStart = previous !== 'stopping' && previous !== 'paused'
+          if (this.stopDeadline) clearTimeout(this.stopDeadline)
+          this.stopDeadline = null
+          this.update({ status: previous === 'paused' ? 'paused' : 'stopped', providerStatus: 'stopped' })
+        },
       })
-      this.startTimer()
     } catch (error) {
-      if (this.snapshotValue.status !== 'unsupported') this.update({ status: 'error', error: { code: 'unknown', message: error instanceof Error ? error.message : 'Could not start speech recognition.', recoverable: true } })
+      if (!current()) return
+      this.stopTimer()
+      this.preserveOnStart = true
+      this.invalidateRun()
+      this.update({ status: 'error', providerStatus: 'error', error: { code: 'unknown', message: error instanceof Error ? error.message : 'Could not start speech recognition.', recoverable: true } })
     }
   }
-  pause(): void { if (this.snapshotValue.status !== 'listening') return; this.paused = true; this.provider.stop(); this.stopTimer(); this.update({ status: 'paused', providerStatus: 'stopped' }) }
-  async resume(): Promise<void> { if (this.snapshotValue.status !== 'paused') return; this.paused = false; await this.startProviderWithoutReset() }
-  stop(): void { this.paused = true; this.provider.stop(); this.provider.abort(); this.stopTimer(); this.update({ status: 'stopped', providerStatus: 'stopped' }) }
-  dispose(): void { this.stop(); this.listeners.clear() }
 
-  private async startProviderWithoutReset(): Promise<void> {
-    this.update({ status: 'starting', error: null })
-    await this.provider.start({
-      onResult: (raw) => { const event = this.adapter.adapt(raw); if (!event) return; this.engine.ingest(event); this.emit() },
-      onStatus: (status) => this.update({ providerStatus: status, status: status === 'listening' ? 'listening' : this.snapshotValue.status }),
-      onError: (error) => this.update({ status: 'error', error }),
-      onEnd: () => { if (!this.paused) this.update({ status: 'stopped', providerStatus: 'stopped' }) },
-    })
-    this.startTimer()
+  private startTimer(): void {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = setInterval(() => this.update({ elapsedSeconds: Math.floor((this.accumulatedMs + (this.activeSince === null ? 0 : Date.now() - this.activeSince)) / 1000) }), 1000)
   }
-  private startTimer(): void { this.stopTimer(); this.timer = window.setInterval(() => this.update({ elapsedSeconds: this.snapshotValue.startedAt ? Math.floor((Date.now() - this.snapshotValue.startedAt) / 1000) : 0 }), 1000) }
-  private stopTimer(): void { if (this.timer !== null) window.clearInterval(this.timer); this.timer = null }
-  private update(changes: Partial<PresentationSessionSnapshot>): void { this.snapshotValue = { ...this.snapshotValue, ...changes, alignment: this.engine.currentState }; this.emit() }
-  private emit(): void { for (const listener of this.listeners) listener() }
+
+  private stopTimer(): void {
+    if (this.activeSince !== null) { this.accumulatedMs += Date.now() - this.activeSince; this.activeSince = null }
+    if (this.timer) clearInterval(this.timer)
+    this.timer = null
+    this.update({ elapsedSeconds: Math.floor(this.accumulatedMs / 1000) })
+  }
+
+  private invalidateRun(): void {
+    this.generation += 1
+    if (this.stopDeadline) clearTimeout(this.stopDeadline)
+    this.stopDeadline = null
+    this.stopTimer()
+    this.provider.abort()
+  }
+
+  private update(changes: Partial<PresentationSessionSnapshot>): void {
+    this.snapshotValue = { ...this.snapshotValue, ...changes, alignment: this.engine.currentState }
+    if (!this.disposed) for (const listener of this.listeners) listener()
+  }
 }
 
 export function usePresentationSession(text: string, provider?: SpeechProvider) {
@@ -80,5 +195,6 @@ export function usePresentationSession(text: string, provider?: SpeechProvider) 
   const pause = useCallback(() => controller.pause(), [controller])
   const resume = useCallback(() => controller.resume(), [controller])
   const stop = useCallback(() => controller.stop(), [controller])
-  return { ...controller.snapshot, start, pause, resume, stop, supported: controller.snapshot.status !== 'unsupported' }
+  const reset = useCallback(() => controller.reset(), [controller])
+  return { ...controller.snapshot, document: controller.document, start, pause, resume, stop, reset, supported: controller.supported }
 }

@@ -72,8 +72,9 @@ export function validateTranscriptEvent(value: unknown): TranscriptEvent {
   if (typeof event.sessionId !== 'string' || !event.sessionId.trim()) throw new TranscriptEventValidationError('sessionId is required')
   if (typeof event.segmentId !== 'string' || !event.segmentId.trim()) throw new TranscriptEventValidationError('segmentId is required')
   if (!Number.isInteger(event.revision) || (event.revision as number) < 0) throw new TranscriptEventValidationError('revision must be a non-negative integer')
-  if (event.kind !== 'interim' && event.kind !== 'final') throw new TranscriptEventValidationError('kind must be interim or final')
+  if (event.kind !== 'interim' && event.kind !== 'final' && event.kind !== 'retract') throw new TranscriptEventValidationError('kind must be interim, final, or retract')
   if (typeof event.text !== 'string') throw new TranscriptEventValidationError('text must be a string')
+  if (event.kind === 'retract' && event.text !== '') throw new TranscriptEventValidationError('retraction text must be empty')
   if (!isOptionalString(event.language) || !isOptionalString(event.provider)) throw new TranscriptEventValidationError('language and provider must be strings')
   if (!isOptionalFiniteNumber(event.providerTimestampMs) || (event.providerTimestampMs !== undefined && (event.providerTimestampMs as number) < 0)) {
     throw new TranscriptEventValidationError('providerTimestampMs must be a non-negative number')
@@ -210,6 +211,7 @@ export class TranscriptLifecycle {
     const current = this.segmentsById.get(event.segmentId)
     if (current && event.revision < current.revision) return 'stale-revision'
     if (this.sealed.has(event.segmentId)) return 'sealed-segment'
+    if (event.kind === 'retract' && current?.kind !== 'interim') return 'stale-revision'
     if (current && event.revision === current.revision && event.text !== current.text) return 'revision-conflict'
     return null
   }
@@ -237,7 +239,8 @@ export class TranscriptLifecycle {
   }
 
   private apply(event: TranscriptEvent): TranscriptEvent {
-    this.segmentsById.set(event.segmentId, event)
+    if (event.kind === 'retract') this.segmentsById.delete(event.segmentId)
+    else this.segmentsById.set(event.segmentId, event)
     if (event.kind === 'final') this.sealed.add(event.segmentId)
     return event
   }

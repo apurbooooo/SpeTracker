@@ -1,4 +1,4 @@
-export type SpeechRecognitionKind = 'interim' | 'final'
+export type SpeechRecognitionKind = 'interim' | 'final' | 'retract'
 
 export type SpeechSupport = {
   readonly supported: boolean
@@ -8,6 +8,7 @@ export type SpeechSupport = {
 
 export type ProviderSpeechEvent = {
   readonly resultIndex: number
+  readonly runId: string
   readonly text: string
   readonly kind: SpeechRecognitionKind
   readonly confidence?: number

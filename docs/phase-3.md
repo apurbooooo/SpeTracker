@@ -1,10 +1,10 @@
 # SpeTracker Phase 3 — real-time speech tracking
 
-Phase 3 connects the Phase 2 adaptive alignment engine to an explicit, browser-provided speech-recognition session. The alignment engine remains the single source of truth for script position; the UI never maintains a competing cursor.
+Phase 3 connects the Phase 2 adaptive alignment engine to an explicit, browser-provided speech-recognition session. The alignment engine owns live script position. The timed demo has a separate cursor and never starts recognition.
 
 ## Architecture and data flow
 
-`BrowserSpeechProvider` feature-detects `SpeechRecognition` / `webkitSpeechRecognition`, requests microphone access only from the Start listening button, and converts browser callbacks to provider events. `TranscriptAdapter` converts those events to the Phase 2 `TranscriptEvent` contract, retaining a stable segment ID per browser result index, monotonically increasing revisions, and a zero-based receive sequence. `PresentationSessionController` owns one prepared script, one Phase 2 `AdaptiveAlignmentEngine`, one adapter, and one provider. `usePresentationSession` exposes its immutable snapshot to the Studio UI.
+`BrowserSpeechProvider` feature-detects `SpeechRecognition` / `webkitSpeechRecognition`, requests microphone access only from an explicit Start listening action, and converts browser callbacks to provider events. Each recognizer instance has a run ID. `TranscriptAdapter` combines that ID with the browser result index, retaining monotonically increasing revisions and a receive sequence within one presentation session. `PresentationSessionController` owns one prepared script, one Phase 2 `AdaptiveAlignmentEngine`, one adapter, and one provider. `usePresentationSession` exposes its immutable snapshot and ScriptDocument to the Studio UI.
 
 ```text
 Browser microphone / SpeechRecognition
@@ -23,15 +23,15 @@ A provider implements `SpeechProvider`: `support`, `start(handlers)`, `stop()`, 
 
 ## Transcript adapter behavior
 
-The adapter trims and ignores empty hypotheses, assigns `browser-result-N` segment IDs, increments revisions when a result changes or transitions interim-to-final, suppresses unchanged duplicate hypotheses, and assigns monotonically increasing receive sequences. Recognition confidence remains separate from alignment confidence. The adapter does not perform script matching.
+The adapter trims ordinary hypotheses, assigns `browser-RUN-result-N` segment IDs, increments revisions when a result changes or transitions interim-to-final, suppresses unchanged duplicates, and assigns monotonically increasing receive sequences. A disappearing interim result emits a `retract` event with empty text. The Phase 2 lifecycle removes only unfinalized interim segments; finalized segments cannot be retracted. The alignment engine returns its tentative cursor to committed progress, then reevaluates any remaining interim hypothesis. Recognition confidence remains separate from alignment confidence.
 
 ## Session lifecycle
 
-A presentation starts only after an explicit click. Start resets the Phase 2 engine and session clock, then starts the provider. Interim events update tentative progress; final events commit only under the existing Phase 2 confidence and ambiguity rules. Pause stops recognition while preserving committed progress. Resume starts recognition again without resetting the engine. Stop/End aborts recognition, clears timers, and removes provider listeners. Component unmount disposes the session.
+A presentation starts only after an explicit click. A fresh Start resets the engine and clock; Start after an unexpected end or recoverable error preserves committed progress. Interim events update tentative progress; final events commit under the existing Phase 2 confidence and ambiguity rules. Pause stops recognition while preserving committed progress. Resume starts a new recognizer run without resetting the engine. Stop gives the recognizer up to one second to deliver a final result, then aborts if needed. Reset and component disposal abort immediately. All callbacks are fenced by the active recognizer and controller generation. The clock counts active listening time only.
 
 ## Permission, privacy, and errors
 
-SpeTracker never requests microphone permission on application load or when opening the Studio. It does not record, store, or upload raw audio. Browser recognition may use browser/vendor recognition services; this implementation does not claim that recognition is offline. Permission denial, missing microphone, service errors, unexpected termination, and unsupported browsers are surfaced in the Studio rather than silently treated as successful listening.
+SpeTracker never requests microphone permission on application load or when opening the Studio. Live speech requires an explicit activation and microphone permission. The app does not record, store, or directly upload raw audio. Browser recognition may send audio to a browser/vendor service; local or offline processing is not guaranteed. The Studio discloses this before Start. Permission denial, missing microphone, service errors, unexpected termination, and unsupported browsers are surfaced in the Studio.
 
 ## Browser compatibility
 
@@ -43,14 +43,15 @@ Run:
 
 ```sh
 npm test
-node --test tests/phase3.test.mjs
+node tests/phase3.test.mjs
+node tests/phase3.lifecycle.test.mjs
 npx tsc -b --pretty false
 npm run build
 git diff --check
 ```
 
-The Phase 3 tests cover adapter revisions, stable IDs, duplicate prevention, empty results, support detection, and fake-provider start/stop behavior. Phase 1 and Phase 2 suites remain unchanged and run through `npm test`.
+The Phase 3 tests cover adapter revisions, run-scoped IDs, duplicate prevention, interim retraction, controllable recognizer callbacks, pause/resume, stale-callback fencing, graceful stop, errors, timers, unsupported browsers, and source-offset Studio rendering. Phase 1 and Phase 2 suites remain in `npm test`. Mocked tests do not establish real microphone functionality.
 
 ## Known limitations and future provider integration points
 
-The browser provider exposes the browser's recognition behavior, which can stop unexpectedly and may not be available in Firefox. Language is currently `en-US`; the provider contract can later accept a session language. The current browser adapter uses result indices as segment identity because that is the stable identity available at this boundary; a future provider should provide an equivalent stable segment ID. Demo fallback remains available for unsupported browsers, but it is clearly labeled and never presents simulated movement as live recognition.
+The browser provider exposes the browser's recognition behavior, which can stop unexpectedly and may not be available in Firefox. Language is currently `en-US`; the provider contract can later accept a session language. Capability detection checks API exposure, not permission or service health. Recognition depends on browser implementation and may use remote processing. Demo fallback remains available for unsupported browsers and uses no microphone. Live summaries show only observed cursor position and active duration; sample demo statistics remain separately labeled.

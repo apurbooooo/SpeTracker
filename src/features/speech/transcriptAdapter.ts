@@ -2,8 +2,8 @@ import type { ProviderSpeechEvent } from './types'
 import type { TranscriptEvent } from '../alignment'
 
 export class TranscriptAdapter {
-  private readonly revisions = new Map<number, number>()
-  private readonly lastByResult = new Map<number, string>()
+  private readonly revisions = new Map<string, number>()
+  private readonly lastByResult = new Map<string, string>()
   private receiveSequence = 0
 
   constructor(private readonly sessionId: string, private readonly provider = 'browser-speech') {}
@@ -12,16 +12,18 @@ export class TranscriptAdapter {
 
   adapt(input: ProviderSpeechEvent): TranscriptEvent | null {
     const text = input.text.trim()
-    if (!text) return null
-    const previous = this.lastByResult.get(input.resultIndex)
-    const revision = this.revisions.get(input.resultIndex) ?? 0
+    const segmentId = `browser-${input.runId}-result-${input.resultIndex}`
+    if (!text && input.kind !== 'retract') return null
+    const previous = this.lastByResult.get(segmentId)
+    if (input.kind === 'retract' && (!previous || previous.startsWith('final:'))) return null
+    const revision = this.revisions.get(segmentId) ?? 0
     if (previous === `${input.kind}:${text}`) return null
     const nextRevision = previous === undefined ? revision : revision + 1
-    this.revisions.set(input.resultIndex, nextRevision)
-    this.lastByResult.set(input.resultIndex, `${input.kind}:${text}`)
+    this.revisions.set(segmentId, nextRevision)
+    this.lastByResult.set(segmentId, `${input.kind}:${text}`)
     return {
       sessionId: this.sessionId,
-      segmentId: `browser-result-${input.resultIndex}`,
+      segmentId,
       revision: nextRevision,
       kind: input.kind,
       text,

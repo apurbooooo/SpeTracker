@@ -46,6 +46,7 @@ export class BrowserSpeechProvider implements SpeechProvider {
   private recognition: RecognitionLike | null = null
   private handlers: SpeechProviderHandlers | null = null
   private stopping = false
+  private runNumber = 0
 
   constructor(private readonly target: Window = window) { this.support = detectSpeechSupport(target) }
 
@@ -55,41 +56,62 @@ export class BrowserSpeechProvider implements SpeechProvider {
       handlers.onError?.(error)
       throw new Error(error.message)
     }
-    this.stop()
+    // A replacement run must not share a microphone or callbacks with the old one.
+    this.abort()
     const speechTarget = this.target as SpeechWindow
     const Constructor = speechTarget.SpeechRecognition ?? speechTarget.webkitSpeechRecognition!
     const recognition = new Constructor()
+    const runNumber = ++this.runNumber
+    const runId = `run-${runNumber}`
+    const interimIndexes = new Set<number>()
     this.recognition = recognition
     this.handlers = handlers
     this.stopping = false
     recognition.continuous = true
     recognition.interimResults = true
     recognition.lang = 'en-US'
-    recognition.onstart = () => handlers.onStatus?.('listening')
+    const active = () => this.recognition === recognition && this.runNumber === runNumber
+    const retract = (index: number) => {
+      if (!interimIndexes.delete(index)) return
+      handlers.onResult({ runId, resultIndex: index, text: '', kind: 'retract' })
+    }
+    const retractAll = () => { for (const index of [...interimIndexes]) retract(index) }
+    recognition.onstart = () => { if (active()) handlers.onStatus?.('listening') }
     recognition.onresult = (event) => {
+      if (!active()) return
+      for (const index of [...interimIndexes]) if (index >= event.results.length) retract(index)
       for (let index = event.resultIndex; index < event.results.length; index += 1) {
         const result = event.results[index]
         const item = result[0]
         const text = item?.transcript?.trim() ?? ''
-        if (!text) continue
-        const output: ProviderSpeechEvent = { resultIndex: index, text, kind: result.isFinal ? 'final' : 'interim', confidence: item?.confidence }
+        if (!text) { retract(index); continue }
+        if (result.isFinal) interimIndexes.delete(index)
+        else interimIndexes.add(index)
+        const output: ProviderSpeechEvent = { runId, resultIndex: index, text, kind: result.isFinal ? 'final' : 'interim', confidence: item?.confidence }
         handlers.onResult(output)
       }
     }
     recognition.onerror = (event) => {
+      if (!active()) return
+      if (this.stopping && event.error === 'aborted') return
+      retractAll()
       const error = providerError(event)
       handlers.onError?.(error)
       handlers.onStatus?.('error')
     }
     recognition.onend = () => {
-      if (this.recognition !== recognition) return
+      if (!active()) return
+      retractAll()
       this.detach(recognition)
       this.recognition = null
       handlers.onEnd?.()
-      handlers.onStatus?.(this.stopping ? 'stopped' : 'stopped')
+      handlers.onStatus?.('stopped')
     }
     handlers.onStatus?.('starting')
-    recognition.start()
+    try { recognition.start() } catch (error) {
+      if (active()) { try { recognition.abort() } catch { /* service never started */ }; this.detach(recognition); this.recognition = null }
+      throw error
+    }
   }
 
   stop(): void {
@@ -103,7 +125,6 @@ export class BrowserSpeechProvider implements SpeechProvider {
   abort(): void {
     const recognition = this.recognition
     if (!recognition) return
-    this.stopping = true
     try { recognition.abort() } catch { /* already stopped */ }
     this.detach(recognition)
     this.recognition = null

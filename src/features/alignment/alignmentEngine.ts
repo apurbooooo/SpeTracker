@@ -73,6 +73,17 @@ export class AdaptiveAlignmentEngine {
   }
 
   private processEvent(event: TranscriptEvent): void {
+    if (event.kind === 'retract') {
+      const remaining = this.lifecycle.snapshot().segments
+        .filter((segment) => segment.kind === 'interim')
+        .sort((a, b) => (b.receiveSequence ?? -1) - (a.receiveSequence ?? -1))[0]
+      this.state = freeze({ ...this.state, tentativeCursor: this.state.committedCursor,
+        currentTokenIndex: this.document.tokens.length ? Math.min(this.document.tokens.length - 1, this.state.committedCursor) : null,
+        pendingSkips: [], lastMatch: null, status: 'tracking',
+        diagnostics: { ...this.state.diagnostics, lastEvent: 'retract', pendingSkipCount: 0, message: 'Interim recognition retracted' } })
+      if (remaining) this.processEvent(remaining)
+      return
+    }
     const match = matchTranscript(this.document, event.text, {
       cursor: this.state.tentativeCursor,
       windowBack: this.options.windowBack,

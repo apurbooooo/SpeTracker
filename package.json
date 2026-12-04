@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "node tests/phase1.test.mjs && node tests/alignment/tokenizer.test.mjs && node tests/alignment/transcriptLifecycle.test.mjs && node tests/alignment/sequenceMatcher.test.mjs && node tests/alignment/alignmentEngine.test.mjs && node tests/phase3.test.mjs",
+    "test": "node tests/phase1.test.mjs && node tests/alignment/tokenizer.test.mjs && node tests/alignment/transcriptLifecycle.test.mjs && node tests/alignment/sequenceMatcher.test.mjs && node tests/alignment/alignmentEngine.test.mjs && node tests/phase3.test.mjs && node tests/phase3.lifecycle.test.mjs",
     "benchmark": "node tests/alignment/benchmark.mjs",
     "preview": "vite preview"
   },

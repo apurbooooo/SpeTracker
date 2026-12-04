@@ -28,6 +28,17 @@ test('replaces interim revisions, seals finals, and rejects stale or duplicate e
   assert.equal(lifecycle.ingest(event({ revision: 1, kind: 'interim', text: 'old' })).reason, 'stale-revision')
 })
 
+test('retracts only an interim segment and never a finalized segment', () => {
+  const lifecycle = new TranscriptLifecycle('session-1')
+  lifecycle.ingest(event())
+  const removed = lifecycle.ingest(event({ revision: 1, kind: 'retract', text: '' }))
+  assert.equal(removed.accepted, true)
+  assert.equal(removed.snapshot.segments.length, 0)
+  assert.equal(lifecycle.ingest(event({ segmentId: 'segment-2', kind: 'final' })).accepted, true)
+  assert.equal(lifecycle.ingest(event({ segmentId: 'segment-2', revision: 1, kind: 'retract', text: '' })).reason, 'sealed-segment')
+  assert.throws(() => validateTranscriptEvent(event({ kind: 'retract', text: 'still here' })), /retraction text/)
+})
+
 test('buffers out-of-order events and exposes explicit sequence gaps', () => {
   const lifecycle = new TranscriptLifecycle('session-1')
   const buffered = lifecycle.ingest(event({ segmentId: 's2', receiveSequence: 2, text: 'third' }))

@@ -27,7 +27,7 @@ export interface ScriptDocument {
   readonly paragraphs: readonly ScriptSpan[]
 }
 
-export type TranscriptKind = 'interim' | 'final'
+export type TranscriptKind = 'interim' | 'final' | 'retract'
 
 export interface TranscriptEvent {
   readonly sessionId: string
@@ -143,7 +143,7 @@ export interface MatchResult {
 export type AlignmentStatus = 'idle' | 'tracking' | 'revising' | 'resyncing' | 'low-confidence' | 'reset'
 
 export interface AlignmentDiagnostics {
-  readonly lastEvent: 'interim' | 'final' | 'reset' | null
+  readonly lastEvent: 'interim' | 'final' | 'retract' | 'reset' | null
   readonly ignoredInterimReversal: boolean
   readonly pendingSkipCount: number
   readonly extraSpeechCount: number
