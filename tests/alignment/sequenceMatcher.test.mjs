@@ -1,0 +1,49 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { build } from 'esbuild'
+
+const bundled = await build({ entryPoints: ['src/features/alignment/index.ts'], bundle: true, platform: 'node', format: 'esm', write: false })
+const { matchTranscript, prepareScript, tokenizeTranscript } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`)
+const prepare = (text) => prepareScript('script-1', 'revision-1', text)
+
+test('matches normal sequential speech with evidence and full confidence', () => {
+  const result = matchTranscript(prepare('Good morning everyone.'), 'Good morning everyone.', { cursor: 0 })
+  assert.equal(result.confidence, 1)
+  assert.equal(result.suggestedCursor, 3)
+  assert.equal(result.evidence.length, 3)
+  assert.ok(result.evidence.every((item) => item.operation === 'match'))
+})
+
+test('handles fillers, skipped script words, and extra speech without fabricating transcript words', () => {
+  const result = matchTranscript(prepare('We will begin the presentation now.'), 'um We will presentation now extra', { cursor: 0 })
+  assert.equal(result.suggestedCursor, 6)
+  assert.ok(result.insertionCount >= 2)
+  assert.ok(result.deletionCount >= 1)
+  assert.ok(result.confidence < 1)
+  assert.equal(result.transcript.some((word) => word.normalized === 'extra'), true)
+})
+
+test('uses a bounded deterministic candidate ranking for repeated words', () => {
+  const document = prepare('go go now')
+  const first = matchTranscript(document, 'go', { cursor: 0, windowBack: 2, windowForward: 3 })
+  const second = matchTranscript(document, 'go', { cursor: 0, windowBack: 2, windowForward: 3 })
+  assert.deepEqual(first, second)
+  assert.equal(first.ambiguous, true)
+  assert.equal(first.suggestedCursor, 1)
+})
+
+test('aligns Bengali script and preserves transcript token offsets', () => {
+  const transcript = tokenizeTranscript('এটি একটি বাক্য।', 'bn-segment', 2)
+  const result = matchTranscript(prepare('এটি একটি বাক্য। পরের অংশ।'), transcript, { cursor: 0 })
+  assert.equal(result.suggestedCursor, 3)
+  assert.equal(result.confidence, 1)
+  assert.equal(transcript[0].startOffset, 0)
+  assert.equal(transcript[2].text, 'বাক্য')
+})
+
+test('supports local forward windows without searching an unbounded script', () => {
+  const document = prepare(Array.from({ length: 200 }, (_, index) => `word${index}`).join(' '))
+  const result = matchTranscript(document, 'word150 word151', { cursor: 150, windowBack: 4, windowForward: 8 })
+  assert.equal(result.suggestedCursor, 152)
+  assert.ok(result.candidates.every((candidate) => candidate.startTokenIndex >= 146 && candidate.startTokenIndex <= 158))
+})
