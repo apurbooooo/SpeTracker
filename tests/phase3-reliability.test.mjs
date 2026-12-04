@@ -1,0 +1,149 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { build } from 'esbuild'
+
+async function load(entry) {
+  const result = await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', write: false })
+  return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`)
+}
+
+const alignment = await load('src/features/alignment/index.ts')
+const { AdaptiveAlignmentEngine, prepareScript, tokenizeTranscript } = alignment
+const event = (text, overrides = {}) => ({ sessionId: 'session-1', segmentId: 'segment-1', revision: overrides.revision ?? 0, kind: overrides.kind ?? 'final', text, recognitionConfidence: 1, ...overrides })
+const engineFor = (text) => new AdaptiveAlignmentEngine(prepareScript('script-1', 'revision-1', text), 'session-1')
+
+test('finalized contractions, hyphens, decimals, punctuation, and Bengali use script-compatible tokenization', () => {
+  for (const phrase of [
+    "don't stop now",
+    'state-of-the-art design',
+    'pay 3.14 dollars',
+    'এটি একটি বাক্য।',
+  ]) {
+    const engine = engineFor(phrase)
+    const state = engine.ingest(event(phrase))
+    assert.equal(state.committedCursor, engine.engine?.currentState?.committedCursor ?? prepareScript('x', 'r', phrase).tokens.length)
+    assert.equal(state.alignmentConfidence, 1)
+  }
+})
+
+test('final correction retires obsolete tentative progress from the same segment anchor', () => {
+  const engine = engineFor('one two three four')
+  assert.equal(engine.ingest(event('one two three four', { kind: 'interim' })).tentativeCursor, 4)
+  const corrected = engine.ingest(event('one two', { kind: 'final', revision: 1 }))
+  assert.equal(corrected.committedCursor, 2)
+  assert.equal(corrected.tentativeCursor, 2)
+})
+
+test('distant final correction matches from its original anchor and preserves committed progress', () => {
+  const script = Array.from({ length: 100 }, (_, index) => `word${index}`).join(' ')
+  const engine = engineFor(script)
+  engine.ingest(event('word50 word51 word52', { kind: 'interim' }))
+  const corrected = engine.ingest(event('word0 word1 word2', { kind: 'final', revision: 1 }))
+  assert.equal(corrected.committedCursor, 3)
+  assert.equal(corrected.tentativeCursor, 3)
+})
+
+test('multiple interim segments retain valid later evidence after one segment finalizes', () => {
+  const engine = engineFor('one two three four five six')
+  engine.ingest(event('one two', { kind: 'interim', segmentId: 'a' }))
+  engine.ingest(event('three four', { kind: 'interim', segmentId: 'b' }))
+  const state = engine.ingest(event('one', { kind: 'final', segmentId: 'a', revision: 1 }))
+  assert.equal(state.committedCursor, 1)
+  assert.equal(state.tentativeCursor, 4)
+})
+
+test('retraction followed by corrected interim uses the original segment anchor', () => {
+  const engine = engineFor('one two three four')
+  engine.ingest(event('one two three', { kind: 'interim', segmentId: 'a' }))
+  engine.ingest(event('', { kind: 'interim', segmentId: 'a', revision: 1 }))
+  const corrected = engine.ingest(event('one two', { kind: 'interim', segmentId: 'a', revision: 2 }))
+  assert.equal(corrected.committedCursor, 0)
+  assert.equal(corrected.tentativeCursor, 2)
+})
+
+const speech = await load('src/features/speech/browserSpeechProvider.ts')
+const { BrowserSpeechProvider } = speech
+
+class MockRecognition {
+  static instances = []
+  constructor() { this.active = false; this.aborted = false; this.stopped = false; MockRecognition.instances.push(this) }
+  start() { this.active = true; this.onstart?.() }
+  stop() { this.stopped = true }
+  abort() { this.aborted = true }
+  emitEnd() { this.active = false; this.onend?.() }
+  emitResult(text) { this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: text, confidence: 1 } }] }) }
+}
+
+function speechTarget() { return { SpeechRecognition: MockRecognition } }
+
+test('provider serializes replacement until delayed old recognizer end and fences stale callbacks', async () => {
+  MockRecognition.instances.length = 0
+  const provider = new BrowserSpeechProvider(speechTarget())
+  const received = []
+  await provider.start({ onResult: (event) => received.push(event) })
+  const replacement = provider.start({ onResult: (event) => received.push({ replacement: true, ...event }) })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(MockRecognition.instances.length, 1)
+  MockRecognition.instances[0].emitResult('old')
+  MockRecognition.instances[0].emitEnd()
+  await replacement
+  assert.equal(MockRecognition.instances.length, 2)
+  MockRecognition.instances[0].emitResult('late old')
+  MockRecognition.instances[1].emitResult('new')
+  assert.deepEqual(received.map((event) => event.text), ['old', 'new'])
+})
+
+test('provider recovers when replacement termination never arrives', async () => {
+  MockRecognition.instances.length = 0
+  const provider = new BrowserSpeechProvider(speechTarget())
+  await provider.start({ onResult: () => {} })
+  await provider.start({ onResult: () => {} })
+  assert.equal(MockRecognition.instances.length, 2)
+})
+
+test('provider attempts abort cleanup when stop throws and reports the failure', async () => {
+  class ThrowingRecognition extends MockRecognition {
+    stop() { throw new Error('stop exploded') }
+    abort() { throw new Error('abort exploded') }
+  }
+  const provider = new BrowserSpeechProvider({ SpeechRecognition: ThrowingRecognition })
+  const errors = []
+  await provider.start({ onResult: () => {}, onError: (error) => errors.push(error) })
+  provider.stop()
+  assert.equal(errors.length, 1)
+  assert.match(errors[0].message, /abort also failed/i)
+})
+
+test('graceful finish preserves a final event delivered before timeout and is idempotent', async () => {
+  globalThis.window = { setInterval, clearInterval }
+  const { PresentationSessionController } = await load('src/features/presentation/usePresentationSession.ts')
+  class DelayedProvider {
+    support = { supported: true, constructorName: 'test', reason: null }
+    handlers = null
+    async start(handlers) { this.handlers = handlers; handlers.onStatus?.('listening') }
+    stop() { this.handlers?.onStatus?.('stopping') }
+    abort() { this.handlers?.onEnd?.() }
+    emitFinal(text) { this.handlers?.onResult({ resultIndex: 0, text, kind: 'final', confidence: 1 }) }
+    emitEnd() { this.handlers?.onEnd?.() }
+  }
+  const provider = new DelayedProvider()
+  const controller = new PresentationSessionController('one two three', 'session-1', provider)
+  await controller.start()
+  const first = controller.finish(100)
+  const second = controller.finish(100)
+  setTimeout(() => { provider.emitFinal('one two'); provider.emitEnd() }, 10)
+  const snapshot = await first
+  assert.equal(first, second)
+  assert.equal(snapshot.alignment.committedCursor, 2)
+  assert.equal(snapshot.status, 'stopped')
+})
+
+test('graceful finish times out safely when provider never ends', async () => {
+  globalThis.window = { setInterval, clearInterval }
+  const { PresentationSessionController } = await load('src/features/presentation/usePresentationSession.ts')
+  const provider = { support: { supported: true, constructorName: 'test', reason: null }, async start(handlers) { this.handlers = handlers; handlers.onStatus?.('listening') }, stop() {}, abort() {} }
+  const controller = new PresentationSessionController('one two', 'session-timeout', provider)
+  await controller.start()
+  const snapshot = await controller.finish(20)
+  assert.equal(snapshot.status, 'stopped')
+})

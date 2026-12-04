@@ -1,4 +1,4 @@
-import { normalizeToken } from './normalizer'
+import { tokenizeComparison } from './tokenizer'
 import type {
   MatchCandidate,
   MatchEvidence,
@@ -8,7 +8,6 @@ import type {
   TranscriptWord,
 } from './types'
 
-const wordChar = /[\p{L}\p{M}\p{N}]/u
 const defaultFillers = new Set(['um', 'uh', 'erm', 'hmm'])
 
 function freeze<T>(value: T): T {
@@ -20,27 +19,17 @@ function freeze<T>(value: T): T {
 }
 
 export function tokenizeTranscript(text: string, segmentId = 'transcript', revision = 0): readonly TranscriptWord[] {
-  const words: TranscriptWord[] = []
-  let offset = 0
-  while (offset < text.length) {
-    const point = text.codePointAt(offset)
-    const character = point === undefined ? '' : String.fromCodePoint(point)
-    if (!wordChar.test(character)) {
-      offset += character.length
-      continue
-    }
-    const startOffset = offset
-    offset += character.length
-    while (offset < text.length) {
-      const nextPoint = text.codePointAt(offset)
-      const next = nextPoint === undefined ? '' : String.fromCodePoint(nextPoint)
-      if (!wordChar.test(next)) break
-      offset += next.length
-    }
-    const word = text.slice(startOffset, offset)
-    words.push(freeze({ segmentId, revision, index: words.length, text: word, normalized: normalizeToken(word), startOffset, endOffset: offset }))
-  }
-  return Object.freeze(words)
+  return Object.freeze(tokenizeComparison(text).map((word, index) => {
+    const display = word.text.replace(/[^\p{L}\p{M}\p{N}]+$/gu, '')
+    return freeze({
+    segmentId,
+    revision,
+    index,
+    text: display,
+    normalized: word.normalized,
+    startOffset: word.startOffset,
+    endOffset: word.startOffset + display.length,
+  })}))
 }
 
 type Candidate = MatchCandidate & {

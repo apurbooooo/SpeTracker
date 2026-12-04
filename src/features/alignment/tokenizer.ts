@@ -59,6 +59,12 @@ function scanTokens(text: string, start: number, end: number, revisionId: string
   return tokens
 }
 
+/** Shared comparison tokenization for provider transcript text. */
+export function tokenizeComparison(text: string): readonly Pick<ScriptToken, 'text' | 'normalized' | 'startOffset' | 'endOffset'>[] {
+  return Object.freeze(scanTokens(text, 0, text.length, 'comparison', 0).map(({ text: display, normalized, startOffset, endOffset }) =>
+    Object.freeze({ text: display, normalized, startOffset, endOffset })))
+}
+
 function startsWithUppercaseLetter(token: ScriptToken): boolean {
   const firstLetter = [...token.text].find((character) => letter.test(character))
   return firstLetter ? firstLetter.toLocaleUpperCase('en') === firstLetter && firstLetter.toLocaleLowerCase('en') !== firstLetter : false

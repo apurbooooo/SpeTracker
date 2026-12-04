@@ -1,5 +1,6 @@
 export { normalizeToken } from './normalizer'
 export { prepareScript } from './tokenizer'
+export { tokenizeComparison } from './tokenizer'
 export { AdaptiveAlignmentEngine } from './alignmentEngine'
 export { matchTranscript, tokenizeTranscript } from './sequenceMatcher'
 export { TranscriptEventValidationError, TranscriptLifecycle, validateTranscriptEvent } from './transcriptLifecycle'
