@@ -5,8 +5,11 @@ const wordChar = /[\p{L}\p{M}\p{N}]/u
 const letter = /\p{L}/u
 const digit = /\p{N}/u
 const whitespace = /\s/u
+const punctuation = /\p{P}/u
+const sentencePunctuation = /[.!?।]/u
 const paragraphBreak = /\r?\n[ \t]*(?:\r?\n)+/gu
 const abbreviations = new Set(['mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st', 'vs', 'etc', 'e.g', 'i.e', 'u.s', 'u.k'])
+const titleAbbreviations = new Set(['mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st'])
 
 function characterAt(text: string, offset: number): string {
   const point = text.codePointAt(offset)
@@ -42,10 +45,10 @@ function scanTokens(text: string, start: number, end: number, revisionId: string
         letterRun = 0
       } else break
     }
-    // Attached punctuation belongs to the displayed token; source gaps retain whitespace.
+    // Only Unicode punctuation attaches to the displayed token. Symbols and emoji are boundaries.
     while (offset < end) {
       const char = characterAt(text, offset)
-      if (wordChar.test(char) || whitespace.test(char)) break
+      if (wordChar.test(char) || whitespace.test(char) || !punctuation.test(char)) break
       offset += char.length
     }
     const index = tokens.length
@@ -56,11 +59,42 @@ function scanTokens(text: string, start: number, end: number, revisionId: string
   return tokens
 }
 
-function endsSentence(token: ScriptToken): boolean {
-  const withoutClosers = token.text.replace(/["'”’\)\]]+$/u, '')
-  if (!/[.!?]$/u.test(withoutClosers)) return false
-  if (/[!?]$/u.test(withoutClosers)) return true
-  return !abbreviations.has(token.normalized)
+function startsWithUppercaseLetter(token: ScriptToken): boolean {
+  const firstLetter = [...token.text].find((character) => letter.test(character))
+  return firstLetter ? firstLetter.toLocaleUpperCase('en') === firstLetter && firstLetter.toLocaleLowerCase('en') !== firstLetter : false
+}
+
+function punctuationAfter(text: string, token: ScriptToken, nextStart: number): number | null {
+  const gap = text.slice(token.endOffset, nextStart)
+  const match = gap.match(/[.!?।](?:["'”’\)\]}]*)/u)
+  return match?.index === undefined ? null : token.endOffset + match.index + match[0].length
+}
+
+function sentenceTerminatorEnd(text: string, token: ScriptToken, nextStart: number): number | null {
+  const withoutClosers = token.text.replace(/["'”’\)\]}]+$/u, '')
+  if (sentencePunctuation.test(withoutClosers.slice(-1))) {
+    return token.endOffset
+  }
+  return punctuationAfter(text, token, nextStart)
+}
+
+function endsSentence(text: string, token: ScriptToken, nextToken: ScriptToken | undefined, paragraphEnd: number): boolean {
+  const nextStart = nextToken?.startOffset ?? paragraphEnd
+  const terminatorEnd = sentenceTerminatorEnd(text, token, nextStart)
+  if (terminatorEnd === null) return false
+
+  const withoutClosers = token.text.replace(/["'”’\)\]}]+$/u, '')
+  const lastCharacter = withoutClosers.slice(-1)
+  if (lastCharacter === '!' || lastCharacter === '?' || lastCharacter === '।') return true
+  if (lastCharacter !== '.') {
+    const gap = text.slice(token.endOffset, nextStart)
+    return /[!?।]/u.test(gap)
+  }
+
+  if (!abbreviations.has(token.normalized)) return true
+  if (!nextToken) return true
+  if (titleAbbreviations.has(token.normalized)) return false
+  return startsWithUppercaseLetter(nextToken)
 }
 
 /** Freeze text and derived spans for one presentation revision. */
@@ -87,13 +121,16 @@ export function prepareScript(scriptId: string, revisionId: string, originalText
 
       let sentenceStart = firstTokenIndex
       for (let index = firstTokenIndex; index < tokens.length; index++) {
-        if (endsSentence(tokens[index]) || index === tokens.length - 1) {
+        const token = tokens[index]
+        const nextToken = tokens[index + 1]
+        if (endsSentence(originalText, token, nextToken, breakStart) || index === tokens.length - 1) {
           const sentenceIndex = sentences.length
           for (let member = sentenceStart; member <= index; member++) {
             tokens[member] = { ...tokens[member], sentenceIndex }
           }
+          const sentenceEnd = sentenceTerminatorEnd(originalText, token, nextToken?.startOffset ?? breakStart) ?? token.endOffset
           sentences.push({ index: sentenceIndex, startOffset: tokens[sentenceStart].startOffset,
-            endOffset: tokens[index].endOffset, firstTokenIndex: sentenceStart, endTokenIndex: index + 1 })
+            endOffset: sentenceEnd, firstTokenIndex: sentenceStart, endTokenIndex: index + 1 })
           sentenceStart = index + 1
         }
       }

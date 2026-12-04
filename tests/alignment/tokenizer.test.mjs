@@ -45,6 +45,48 @@ test('treats common abbreviations and decimals as nonterminal, but closes quoted
   assert.deepEqual(document.tokens.map((token) => token.sentenceIndex).filter((value, index, values) => index === 0 || value !== values[index - 1]), [0, 1, 2])
 })
 
+test('recognizes Bengali danda as sentence-ending punctuation', () => {
+  const text = 'এটি প্রথম বাক্য। এটি দ্বিতীয় বাক্য।'
+  const document = prepare(text)
+  assert.deepEqual(document.tokens.map((token) => token.text), ['এটি', 'প্রথম', 'বাক্য।', 'এটি', 'দ্বিতীয়', 'বাক্য।'])
+  assert.deepEqual(document.sentences.map((span) => text.slice(span.startOffset, span.endOffset)), [
+    'এটি প্রথম বাক্য।', 'এটি দ্বিতীয় বাক্য।',
+  ])
+})
+
+test('keeps mid-sentence abbreviations intact but closes at true abbreviation boundaries', () => {
+  const midSentence = prepare('Dr. Rahman used e.g. examples in the talk. He met Dr.')
+  assert.deepEqual(midSentence.sentences.map((span) => midSentence.originalText.slice(span.startOffset, span.endOffset)), [
+    'Dr. Rahman used e.g. examples in the talk.', 'He met Dr.',
+  ])
+
+  const boundary = prepare('The examples ended etc. Then we stopped.')
+  assert.deepEqual(boundary.sentences.map((span) => boundary.originalText.slice(span.startOffset, span.endOffset)), [
+    'The examples ended etc.', 'Then we stopped.',
+  ])
+})
+
+test('detects sentence punctuation separated from a word by whitespace', () => {
+  const text = 'First sentence ! পরের বাক্য । শেষ বাক্য?'
+  const document = prepare(text)
+  assert.deepEqual(document.tokens.map((token) => token.text), ['First', 'sentence', 'পরের', 'বাক্য', 'শেষ', 'বাক্য?'])
+  assert.deepEqual(document.sentences.map((span) => text.slice(span.startOffset, span.endOffset)), [
+    'First sentence !', 'পরের বাক্য ।', 'শেষ বাক্য?',
+  ])
+  assert.equal(document.sentences[0].endOffset, text.indexOf('!') + 1)
+  assert.equal(document.sentences[1].endOffset, text.indexOf('।') + 1)
+})
+
+test('keeps emoji and symbols outside word-token boundaries', () => {
+  const text = 'Hello🙂world €100 + বাংলা'
+  const document = prepare(text)
+  assert.deepEqual(document.tokens.map((token) => token.text), ['Hello', 'world', '100', 'বাংলা'])
+  for (const token of document.tokens) {
+    assert.equal(text.slice(token.startOffset, token.endOffset), token.text)
+    assert.equal(/[\p{S}\p{Extended_Pictographic}]/u.test(token.text), false)
+  }
+})
+
 test('single newlines stay in a paragraph; blank lines start a new paragraph and sentence', () => {
   const text = 'First line\ncontinues here\n\n  Second paragraph.\r\n\r\nThird'
   const document = prepare(text)
