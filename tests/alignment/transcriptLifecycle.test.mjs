@@ -55,3 +55,41 @@ test('rejects wrong sessions and resets all lifecycle state', () => {
   assert.deepEqual(snapshot.sealedSegmentIds, [])
   assert.equal(snapshot.expectedReceiveSequence, 0)
 })
+
+test('revalidates buffered revisions against the latest applied segment state', () => {
+  const lifecycle = new TranscriptLifecycle('session-1')
+  lifecycle.ingest(event({ segmentId: 's1', revision: 2, text: 'revision two', receiveSequence: 2 }))
+  lifecycle.ingest(event({ segmentId: 's1', revision: 0, text: 'revision zero', receiveSequence: 0 }))
+  const drained = lifecycle.ingest(event({ segmentId: 's0', receiveSequence: 1, text: 'bridge' }))
+  assert.deepEqual(drained.emitted.map((item) => item.text), ['bridge', 'revision two'])
+  assert.equal(drained.rejectedBuffered.length, 0)
+
+  const stale = lifecycle.ingest(event({ segmentId: 's1', revision: 1, text: 'revision one', receiveSequence: 3 }))
+  assert.equal(stale.accepted, false)
+  assert.equal(stale.reason, 'stale-revision')
+  assert.equal(lifecycle.snapshot().segments.find((item) => item.segmentId === 's1').text, 'revision two')
+})
+
+test('rejects buffered interim events after a final event seals the segment', () => {
+  const lifecycle = new TranscriptLifecycle('session-1')
+  lifecycle.ingest(event({ segmentId: 's1', kind: 'final', text: 'final', receiveSequence: 2 }))
+  lifecycle.ingest(event({ segmentId: 's1', kind: 'interim', revision: 1, text: 'late interim', receiveSequence: 3 }))
+  const first = lifecycle.ingest(event({ segmentId: 's0', receiveSequence: 0, text: 'first' }))
+  assert.deepEqual(first.emitted.map((item) => item.text), ['first'])
+  const drained = lifecycle.ingest(event({ segmentId: 's2', receiveSequence: 1, text: 'second' }))
+  assert.deepEqual(drained.emitted.map((item) => item.text), ['second', 'final'])
+  assert.deepEqual(drained.rejectedBuffered.map((item) => item.reason), ['sealed-segment'])
+  assert.equal(lifecycle.snapshot().segments.find((item) => item.segmentId === 's1').kind, 'final')
+})
+
+test('preserves the first buffered event when receive sequences collide', () => {
+  const lifecycle = new TranscriptLifecycle('session-1')
+  lifecycle.ingest(event({ segmentId: 'first', receiveSequence: 2, text: 'first buffered' }))
+  const collision = lifecycle.ingest(event({ segmentId: 'second', receiveSequence: 2, text: 'conflicting buffered' }))
+  assert.equal(collision.accepted, false)
+  assert.equal(collision.reason, 'sequence-collision')
+  lifecycle.ingest(event({ segmentId: 's0', receiveSequence: 0, text: 'zero' }))
+  const drained = lifecycle.ingest(event({ segmentId: 's1', receiveSequence: 1, text: 'one' }))
+  assert.deepEqual(drained.emitted.map((item) => item.text), ['one', 'first buffered'])
+  assert.equal(lifecycle.snapshot().segments.some((item) => item.text === 'conflicting buffered'), false)
+})

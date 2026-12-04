@@ -47,3 +47,16 @@ test('supports local forward windows without searching an unbounded script', () 
   assert.equal(result.suggestedCursor, 152)
   assert.ok(result.candidates.every((candidate) => candidate.startTokenIndex >= 146 && candidate.startTokenIndex <= 158))
 })
+
+test('does not classify ordinary lexical words as fillers by default', () => {
+  const result = matchTranscript(prepare('you know the answer'), 'you know the answer', { cursor: 0 })
+  assert.equal(result.confidence, 1)
+  assert.equal(result.insertionCount, 0)
+  assert.equal(result.evidence.length, 4)
+})
+
+test('preserves configurable filler behavior', () => {
+  const result = matchTranscript(prepare('begin now'), 'you begin now', { cursor: 0, fillers: ['you'] })
+  assert.equal(result.insertionCount, 1)
+  assert.ok(result.confidence < 1)
+})

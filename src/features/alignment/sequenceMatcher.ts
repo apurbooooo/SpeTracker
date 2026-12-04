@@ -9,7 +9,7 @@ import type {
 } from './types'
 
 const wordChar = /[\p{L}\p{M}\p{N}]/u
-const defaultFillers = new Set(['um', 'uh', 'erm', 'hmm', 'you', 'know'])
+const defaultFillers = new Set(['um', 'uh', 'erm', 'hmm'])
 
 function freeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {

@@ -39,6 +39,17 @@ test('tracks confirmed skipped tokens and extra speech separately', () => {
   assert.ok(state.diagnostics.extraSpeechCount >= 1)
 })
 
+test('removes a confirmed skip when the skipped token is later spoken', () => {
+  const engine = engineFor('one two three four')
+  engine.ingest(event('one', { segmentId: 's1' }))
+  const skipped = engine.ingest(event('one three', { segmentId: 's2' }))
+  assert.deepEqual(skipped.confirmedSkips, [1])
+  const recovered = engine.ingest(event('two', { segmentId: 's3' }))
+  assert.deepEqual(recovered.confirmedSkips, [])
+  assert.equal(recovered.committedCursor, 3)
+  assert.equal(recovered.status, 'tracking')
+})
+
 test('ignores interim cursor reversal but permits strong final backward resynchronization', () => {
   const engine = engineFor('one two three four')
   engine.ingest(event('one two three four', { segmentId: 's1' }))

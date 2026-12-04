@@ -95,6 +95,9 @@ export class AdaptiveAlignmentEngine {
     let status: AlignmentState['status'] = event.kind === 'interim' ? 'revising' : 'tracking'
     let confirmedSkips = [...previous.confirmedSkips]
     let message = event.kind === 'interim' ? 'Interim recognition is tentative' : 'Final transcript aligned'
+    const recoveredSkips = event.kind === 'final' && combinedConfidence >= this.options.commitConfidence
+      ? confirmedSkips.filter((index) => matchedScriptIndices.has(index))
+      : []
 
     if (event.kind === 'interim') {
       if (combinedConfidence >= this.options.tentativeConfidence && !ignoredInterimReversal) {
@@ -108,7 +111,14 @@ export class AdaptiveAlignmentEngine {
         message = 'Interim recognition below confidence gate'
       }
     } else if (combinedConfidence >= this.options.commitConfidence && hasEvidence) {
-      if (match.suggestedCursor < previous.committedCursor && combinedConfidence >= this.options.backwardResyncConfidence) {
+      if (recoveredSkips.length > 0) {
+        confirmedSkips = confirmedSkips.filter((index) => !recoveredSkips.includes(index))
+        message = 'Final transcript recovered previously skipped script tokens'
+        if (match.suggestedCursor >= previous.committedCursor) {
+          committedCursor = match.suggestedCursor
+          tentativeCursor = Math.max(previous.tentativeCursor, match.suggestedCursor)
+        }
+      } else if (match.suggestedCursor < previous.committedCursor && combinedConfidence >= this.options.backwardResyncConfidence) {
         committedCursor = match.suggestedCursor
         tentativeCursor = match.suggestedCursor
         status = 'resyncing'

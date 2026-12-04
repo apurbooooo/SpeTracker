@@ -16,6 +16,7 @@ export type {
   ScriptSpan,
   ScriptToken,
   TranscriptEvent,
+  TranscriptBufferedRejection,
   TranscriptKind,
   TranscriptLifecycleSnapshot,
   TranscriptLifecycleUpdate,

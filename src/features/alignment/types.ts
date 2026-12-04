@@ -46,6 +46,7 @@ export interface TranscriptLifecycleUpdate {
   readonly accepted: boolean
   readonly reason: TranscriptRejectionReason | 'accepted'
   readonly emitted: readonly TranscriptEvent[]
+  readonly rejectedBuffered: readonly TranscriptBufferedRejection[]
   readonly bufferedCount: number
   readonly sequenceGap: readonly [number, number] | null
   readonly snapshot: TranscriptLifecycleSnapshot
@@ -55,6 +56,7 @@ export type TranscriptRejectionReason =
   | 'invalid-event'
   | 'session-mismatch'
   | 'duplicate-event'
+  | 'sequence-collision'
   | 'stale-revision'
   | 'sealed-segment'
   | 'sequence-regression'
@@ -66,6 +68,13 @@ export interface TranscriptLifecycleSnapshot {
   readonly segments: readonly TranscriptSegment[]
   readonly bufferedCount: number
   readonly sequenceGap: readonly [number, number] | null
+}
+
+export interface TranscriptBufferedRejection {
+  readonly receiveSequence: number
+  readonly segmentId: string
+  readonly revision: number
+  readonly reason: 'stale-revision' | 'sealed-segment'
 }
 
 export interface TranscriptSegment {
