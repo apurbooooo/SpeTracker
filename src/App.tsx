@@ -50,10 +50,11 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { demoTranscript, defaultSettings, sampleScriptText, sampleScripts, skippedTranscript, skippedWordIndexes } from './data'
-import { formatDuration, formatWordCount, loadScripts, loadSettings, saveScripts, saveSettings } from './lib/storage'
+import { demoTranscript, defaultSettings, sampleScripts, skippedTranscript } from './data'
+import { formatDuration, formatWordCount, loadScripts, loadSettings, loadWorkspace, saveScripts, saveSettings, saveWorkspace } from './lib/storage'
+import { canPresent, sampleDraft, selectedDraft, upsertScript, withDraft, withoutDraft } from './lib/scriptWorkspace'
 import { formatTimer, nextSentenceIndex, tokenize, wordState } from './lib/demoEngine'
-import type { DemoScenario, Script, Settings, View } from './types'
+import type { DemoScenario, Script, ScriptDraft, Settings, View, Workspace } from './types'
 
 const routeMap: Record<View, string> = {
   home: '/',
@@ -138,8 +139,14 @@ function App() {
   const [view, setView] = useState<View>(() => viewFromPath(window.location.pathname))
   const [scripts, setScripts] = useState<Script[]>(() => loadScripts())
   const [settings, setSettings] = useState<Settings>(() => loadSettings())
-  const [currentTitle, setCurrentTitle] = useState('Untitled presentation')
-  const [currentText, setCurrentText] = useState(sampleScriptText)
+  const [workspace, setWorkspace] = useState<Workspace>(() => {
+    const loaded = loadWorkspace()
+    if (selectedDraft(scripts, loaded)) return loaded
+    return withDraft(loaded, { id: crypto.randomUUID(), title: 'Untitled presentation', text: '' })
+  })
+  const selected = selectedDraft(scripts, workspace)
+  const currentTitle = selected?.title ?? 'Untitled presentation'
+  const currentText = selected?.text ?? ''
   const [toast, setToast] = useState('')
   const prefersReducedMotion = useReducedMotion()
   const reduceMotion = Boolean(settings.reduceMotion || prefersReducedMotion)
@@ -151,8 +158,16 @@ function App() {
   }, [])
 
   useEffect(() => {
-    saveSettings(settings)
+    if (!saveSettings(settings)) setToast('Could not save preferences on this device')
   }, [settings])
+
+  useEffect(() => {
+    if (view === 'studio' && !canPresent(selected)) {
+      window.history.replaceState({}, '', routeMap.editor)
+      setView('editor')
+      setToast('Choose a script with text before presenting')
+    }
+  }, [view, selected])
 
   useEffect(() => {
     if (!toast) return
@@ -161,47 +176,66 @@ function App() {
   }, [toast])
 
   const navigate = (next: View, options?: { replace?: boolean }) => {
-    const path = routeMap[next]
-    if (window.location.pathname !== path) {
-      window.history[options?.replace ? 'replaceState' : 'pushState']({}, '', path)
+    if (next === 'studio' && !canPresent(selected)) {
+      setToast('Choose a script with text before presenting')
+      return
     }
+    navigateTo(next, options)
+  }
+
+  const openScript = (script: Script, destination: View = 'editor') => {
+    const next = { ...workspace, selectedId: script.id }
+    setWorkspace(next)
+    if (!saveWorkspace(next)) setToast('Selection could not be saved on this device')
+    if (destination === 'studio' && !canPresent(selectedDraft(scripts, next))) {
+      setToast('Choose a script with text before presenting')
+      return
+    }
+    navigateTo(destination)
+  }
+
+  const navigateTo = (next: View, options?: { replace?: boolean }) => {
+    const path = routeMap[next]
+    if (window.location.pathname !== path) window.history[options?.replace ? 'replaceState' : 'pushState']({}, '', path)
     setView(next)
     window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' })
   }
 
-  const openScript = (script: Script, destination: View = 'editor') => {
-    setCurrentTitle(script.title)
-    setCurrentText(script.text)
-    navigate(destination)
+  const updateDraft = (changes: Partial<ScriptDraft>) => {
+    if (!selected) return
+    const next = withDraft(workspace, { ...selected, ...changes })
+    setWorkspace(next)
+    if (!saveWorkspace(next)) setToast('Draft could not be saved on this device')
   }
 
   const saveCurrentScript = () => {
-    const title = currentTitle.trim() || 'Untitled presentation'
-    const nextScript: Script = {
-      id: `script-${Date.now()}`,
-      title,
-      text: currentText,
-      updatedAt: 'Edited just now',
-      duration: formatDuration(currentText, settings.pace),
-      status: 'Draft',
-      accent: 'mint',
+    if (!selected) return
+    const nextScripts = upsertScript(scripts, selected, formatDuration(currentText, settings.pace))
+    if (!saveScripts(nextScripts)) {
+      setToast('Script could not be saved on this device')
+      return
     }
-    const nextScripts = [nextScript, ...scripts.filter((script) => script.title !== title)]
     setScripts(nextScripts)
-    saveScripts(nextScripts)
-    setToast('Script saved locally')
+    const nextWorkspace = withoutDraft(workspace, selected.id)
+    setWorkspace(nextWorkspace)
+    if (!saveWorkspace(nextWorkspace)) setToast('Script saved, but selection could not be saved')
+    else setToast('Script saved locally')
   }
 
   const createNew = () => {
-    setCurrentTitle('Untitled presentation')
-    setCurrentText('')
+    const next = withDraft(workspace, { id: crypto.randomUUID(), title: 'Untitled presentation', text: '' })
+    setWorkspace(next)
+    if (!saveWorkspace(next)) setToast('Draft could not be saved on this device')
     navigate('editor')
   }
 
   const loadSample = () => {
-    setCurrentTitle(sampleScripts[0].title)
-    setCurrentText(sampleScriptText)
-    setToast('Sample script loaded')
+    const sample = sampleScripts[0]
+    const next = withDraft(workspace, sampleDraft(sample, crypto.randomUUID()))
+    setWorkspace(next)
+    if (!saveWorkspace(next)) setToast('Sample loaded, but draft could not be saved')
+    else setToast('Sample script loaded')
+    navigateTo('editor')
   }
 
   return (
@@ -209,7 +243,7 @@ function App() {
       <AnimatePresence mode="wait">
         {view === 'home' ? (
           <motion.div key="home" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-            <LandingPage navigate={navigate} onStart={() => { setCurrentText(sampleScriptText); setCurrentTitle(sampleScripts[0].title); navigate('editor') }} reduceMotion={reduceMotion} />
+            <LandingPage navigate={navigate} onStart={loadSample} reduceMotion={reduceMotion} />
           </motion.div>
         ) : (
           <motion.div key={view} initial={reduceMotion ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.3 }} className="app-layout">
@@ -217,8 +251,8 @@ function App() {
             <main className="app-main">
               <AppTopbar view={view} navigate={navigate} />
               {view === 'dashboard' && <DashboardPage scripts={scripts} onCreate={createNew} onEdit={openScript} onPresent={(script) => openScript(script, 'studio')} onSample={loadSample} reduceMotion={reduceMotion} />}
-              {view === 'editor' && <EditorPage title={currentTitle} text={currentText} setTitle={setCurrentTitle} setText={setCurrentText} onSave={saveCurrentScript} onSample={loadSample} onStart={() => navigate('studio')} settings={settings} setSettings={setSettings} reduceMotion={reduceMotion} />}
-              {view === 'studio' && <StudioPage text={currentText || sampleScriptText} settings={settings} setSettings={setSettings} onExit={() => navigate('summary')} onBack={() => navigate('editor')} reduceMotion={reduceMotion} />}
+              {view === 'editor' && <EditorPage title={currentTitle} text={currentText} setTitle={(title) => updateDraft({ title })} setText={(text) => updateDraft({ text })} onSave={saveCurrentScript} onSample={loadSample} onStart={() => navigate('studio')} settings={settings} setSettings={setSettings} reduceMotion={reduceMotion} />}
+              {view === 'studio' && canPresent(selected) && <StudioPage text={currentText} settings={settings} setSettings={setSettings} onExit={() => navigate('summary')} onBack={() => navigate('editor')} reduceMotion={reduceMotion} />}
               {view === 'summary' && <SummaryPage onPractice={() => navigate('studio')} onDashboard={() => navigate('dashboard')} reduceMotion={reduceMotion} />}
               {view === 'settings' && <SettingsPage settings={settings} setSettings={setSettings} reduceMotion={reduceMotion} />}
               {view === 'about' && <AboutPage onStart={() => navigate('editor')} reduceMotion={reduceMotion} />}
@@ -343,7 +377,7 @@ function AppTopbar({ view, navigate }: { view: View; navigate: (view: View) => v
 function DashboardPage({ scripts, onCreate, onEdit, onPresent, onSample, reduceMotion }: { scripts: Script[]; onCreate: () => void; onEdit: (script: Script) => void; onPresent: (script: Script) => void; onSample: () => void; reduceMotion: boolean }) {
   const [query, setQuery] = useState('')
   const filtered = scripts.filter((script) => script.title.toLowerCase().includes(query.toLowerCase()))
-  return <div className="page-content dashboard-page"><Reveal reduceMotion={reduceMotion}><div className="dashboard-welcome"><div><PageLabel>Friday, December 4, 2025</PageLabel><h2>Good morning, <em>apurb.</em></h2><p>Pick up where you left off, or make a little room for the next idea.</p></div><Button onClick={onCreate} icon={<Plus size={17} />}>New presentation</Button></div></Reveal><div className="dashboard-grid"><Reveal reduceMotion={reduceMotion} delay={0.08} className="quick-start-card"><div className="card-kicker"><Sparkles size={14} /> Quick start</div><h3>Make the room<br /><em>feel a little quieter.</em></h3><p>Start with the sample keynote to see how reading position, pace, and practice work together.</p><button className="card-link" onClick={() => { onSample(); onEdit(scripts[0]) }}>Open sample script <ArrowUpRight size={15} /></button><div className="quick-start-decoration"><span>01</span><span>WORDS<br />ON YOUR<br />SIDE</span></div></Reveal><Reveal reduceMotion={reduceMotion} delay={0.14} className="dashboard-stat-card"><div className="card-kicker">This week</div><strong>3</strong><span>practice sessions</span><div className="mini-bars">{[42, 65, 49, 76, 55, 82, 68].map((height, index) => <span key={index} style={{ height: `${height}%` }} className={index === 6 ? 'mini-bar-active' : ''} />)}</div><div className="stat-foot"><span>+2 from last week</span><ArrowUpRight size={14} /></div></Reveal></div><Reveal reduceMotion={reduceMotion} delay={0.2}><div className="section-toolbar"><div><span className="section-kicker">Your scripts</span><span className="section-count">{scripts.length} total</span></div><div className="script-tools"><label className="search-field"><Search size={16} /><input placeholder="Search scripts" value={query} onChange={(event) => setQuery(event.target.value)} /></label><IconButton label="Filter scripts"><SlidersHorizontal size={17} /></IconButton></div></div><div className="scripts-table">{filtered.map((script, index) => <ScriptRow key={script.id} script={script} index={index} onEdit={() => onEdit(script)} onPresent={() => onPresent(script)} />)}{filtered.length === 0 && <div className="empty-state"><FileText size={22} /><h3>No scripts found</h3><p>Try another search or create a new presentation.</p><Button onClick={onCreate} variant="secondary" icon={<Plus size={15} />}>Create script</Button></div>}</div></Reveal></div>
+  return <div className="page-content dashboard-page"><Reveal reduceMotion={reduceMotion}><div className="dashboard-welcome"><div><PageLabel>Friday, December 4, 2025</PageLabel><h2>Good morning, <em>apurb.</em></h2><p>Pick up where you left off, or make a little room for the next idea.</p></div><Button onClick={onCreate} icon={<Plus size={17} />}>New presentation</Button></div></Reveal><div className="dashboard-grid"><Reveal reduceMotion={reduceMotion} delay={0.08} className="quick-start-card"><div className="card-kicker"><Sparkles size={14} /> Quick start</div><h3>Make the room<br /><em>feel a little quieter.</em></h3><p>Start with the sample keynote to see how reading position, pace, and practice work together.</p><button className="card-link" onClick={onSample}>Open sample script <ArrowUpRight size={15} /></button><div className="quick-start-decoration"><span>01</span><span>WORDS<br />ON YOUR<br />SIDE</span></div></Reveal><Reveal reduceMotion={reduceMotion} delay={0.14} className="dashboard-stat-card"><div className="card-kicker">This week</div><strong>3</strong><span>practice sessions</span><div className="mini-bars">{[42, 65, 49, 76, 55, 82, 68].map((height, index) => <span key={index} style={{ height: `${height}%` }} className={index === 6 ? 'mini-bar-active' : ''} />)}</div><div className="stat-foot"><span>+2 from last week</span><ArrowUpRight size={14} /></div></Reveal></div><Reveal reduceMotion={reduceMotion} delay={0.2}><div className="section-toolbar"><div><span className="section-kicker">Your scripts</span><span className="section-count">{scripts.length} total</span></div><div className="script-tools"><label className="search-field"><Search size={16} /><input placeholder="Search scripts" value={query} onChange={(event) => setQuery(event.target.value)} /></label><IconButton label="Filter scripts"><SlidersHorizontal size={17} /></IconButton></div></div><div className="scripts-table">{filtered.map((script, index) => <ScriptRow key={script.id} script={script} index={index} onEdit={() => onEdit(script)} onPresent={() => onPresent(script)} />)}{filtered.length === 0 && <div className="empty-state"><FileText size={22} /><h3>No scripts found</h3><p>Try another search or create a new presentation.</p><Button onClick={onCreate} variant="secondary" icon={<Plus size={15} />}>Create script</Button></div>}</div></Reveal></div>
 }
 
 function ScriptRow({ script, index, onEdit, onPresent }: { script: Script; index: number; onEdit: () => void; onPresent: () => void }) {
@@ -353,7 +387,7 @@ function ScriptRow({ script, index, onEdit, onPresent }: { script: Script; index
 function EditorPage({ title, text, setTitle, setText, onSave, onSample, onStart, settings, setSettings, reduceMotion }: { title: string; text: string; setTitle: (value: string) => void; setText: (value: string) => void; onSave: () => void; onSample: () => void; onStart: () => void; settings: Settings; setSettings: (settings: Settings) => void; reduceMotion: boolean }) {
   const words = formatWordCount(text)
   const paragraphs = text.trim() ? text.trim().split(/\n\s*\n/).length : 0
-  return <div className="page-content editor-page"><Reveal reduceMotion={reduceMotion}><div className="editor-heading"><div><PageLabel>Writing surface</PageLabel><input className="editor-title-input" value={title} onChange={(event) => setTitle(event.target.value)} aria-label="Script title" /><p>Shape the words before you shape the room.</p></div><div className="editor-heading-actions"><button className="subtle-action" onClick={onSample}><Upload size={15} />Load sample</button><Button onClick={onSave} variant="secondary" icon={<Save size={15} />}>Save script</Button><Button onClick={onStart} icon={<Play size={15} fill="currentColor" />}>Start presenting</Button></div></div></Reveal><div className="editor-layout"><Reveal reduceMotion={reduceMotion} delay={0.08} className="writing-panel"><div className="writing-toolbar"><span><PenLine size={15} />Draft</span><div><button aria-label="Bold"><strong>B</strong></button><button aria-label="Align left"><AlignLeft size={15} /></button><button aria-label="Copy script" onClick={() => navigator.clipboard?.writeText(text)}><Copy size={15} /></button></div></div><textarea className="script-textarea" value={text} onChange={(event) => setText(event.target.value)} placeholder="Paste your presentation script here…" spellCheck="true" /><div className="writing-footer"><span>Autosaved locally</span><span>{text.length} characters</span></div></Reveal><Reveal reduceMotion={reduceMotion} delay={0.14} className="editor-aside"><div className="aside-card preview-card"><div className="aside-card-header"><span>Reading preview</span><Eye size={15} /></div><div className="preview-copy">{text ? text.split(/\n\s*\n/).slice(0, 2).map((paragraph, index) => <p key={index}>{paragraph}</p>) : <span className="preview-empty">Your script preview will appear here.</span>}</div><div className="preview-footer"><span className="preview-cursor" />Next word follows your voice</div></div><div className="aside-card"><div className="aside-card-header"><span>Script stats</span><TimerReset size={15} /></div><div className="stats-grid"><Stat label="Words" value={String(words)} /><Stat label="Paragraphs" value={String(paragraphs)} /><Stat label="Read time" value={formatDuration(text, settings.pace)} /><Stat label="Characters" value={String(text.length)} /></div></div><div className="aside-card controls-card"><div className="aside-card-header"><span>Reading settings</span><SlidersHorizontal size={15} /></div><label className="range-label"><span><Type size={14} />Font size</span><strong>{settings.fontSize}px</strong></label><input type="range" min="24" max="48" value={settings.fontSize} onChange={(event) => setSettings({ ...settings, fontSize: Number(event.target.value) })} /><label className="range-label"><span><Gauge size={14} />Reading pace</span><strong>{settings.pace.toFixed(1)}×</strong></label><input type="range" min="0.7" max="1.5" step="0.1" value={settings.pace} onChange={(event) => setSettings({ ...settings, pace: Number(event.target.value) })} /></div></Reveal></div></div>
+  return <div className="page-content editor-page"><Reveal reduceMotion={reduceMotion}><div className="editor-heading"><div><PageLabel>Writing surface</PageLabel><input className="editor-title-input" value={title} onChange={(event) => setTitle(event.target.value)} aria-label="Script title" /><p>Shape the words before you shape the room.</p></div><div className="editor-heading-actions"><button className="subtle-action" onClick={onSample}><Upload size={15} />Load sample</button><Button onClick={onSave} variant="secondary" icon={<Save size={15} />}>Save script</Button><Button onClick={onStart} icon={<Play size={15} fill="currentColor" />}>Start presenting</Button></div></div></Reveal><div className="editor-layout"><Reveal reduceMotion={reduceMotion} delay={0.08} className="writing-panel"><div className="writing-toolbar"><span><PenLine size={15} />Draft</span><div><button aria-label="Bold"><strong>B</strong></button><button aria-label="Align left"><AlignLeft size={15} /></button><button aria-label="Copy script" onClick={() => navigator.clipboard?.writeText(text)}><Copy size={15} /></button></div></div><textarea className="script-textarea" value={text} onChange={(event) => setText(event.target.value)} placeholder="Paste your presentation script here…" spellCheck="true" /><div className="writing-footer"><span>Local draft</span><span>{text.length} characters</span></div></Reveal><Reveal reduceMotion={reduceMotion} delay={0.14} className="editor-aside"><div className="aside-card preview-card"><div className="aside-card-header"><span>Reading preview</span><Eye size={15} /></div><div className="preview-copy">{text ? text.split(/\n\s*\n/).slice(0, 2).map((paragraph, index) => <p key={index}>{paragraph}</p>) : <span className="preview-empty">Your script preview will appear here.</span>}</div><div className="preview-footer"><span className="preview-cursor" />Next word follows your voice</div></div><div className="aside-card"><div className="aside-card-header"><span>Script stats</span><TimerReset size={15} /></div><div className="stats-grid"><Stat label="Words" value={String(words)} /><Stat label="Paragraphs" value={String(paragraphs)} /><Stat label="Read time" value={formatDuration(text, settings.pace)} /><Stat label="Characters" value={String(text.length)} /></div></div><div className="aside-card controls-card"><div className="aside-card-header"><span>Reading settings</span><SlidersHorizontal size={15} /></div><label className="range-label"><span><Type size={14} />Font size</span><strong>{settings.fontSize}px</strong></label><input type="range" min="24" max="48" value={settings.fontSize} onChange={(event) => setSettings({ ...settings, fontSize: Number(event.target.value) })} /><label className="range-label"><span><Gauge size={14} />Reading pace</span><strong>{settings.pace.toFixed(1)}×</strong></label><input type="range" min="0.7" max="1.5" step="0.1" value={settings.pace} onChange={(event) => setSettings({ ...settings, pace: Number(event.target.value) })} /></div></Reveal></div></div>
 }
 
 function Stat({ label, value }: { label: string; value: string }) { return <div className="stat"><strong>{value}</strong><span>{label}</span></div> }

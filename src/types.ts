@@ -11,6 +11,9 @@ export type Script = {
   accent: string
 }
 
+export type ScriptDraft = { id: string; title: string; text: string }
+export type Workspace = { selectedId: string | null; drafts: Record<string, ScriptDraft> }
+
 export type Settings = {
   fontSize: number
   pace: number
