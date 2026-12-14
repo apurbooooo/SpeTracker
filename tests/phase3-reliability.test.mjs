@@ -147,3 +147,66 @@ test('graceful finish times out safely when provider never ends', async () => {
   const snapshot = await controller.finish(20)
   assert.equal(snapshot.status, 'stopped')
 })
+
+test('configures recognition language, propagates to transcript events, and handles Chromium interim zero confidence', async () => {
+  globalThis.window = { setInterval, clearInterval }
+  const { PresentationSessionController } = await load('src/features/presentation/usePresentationSession.ts')
+  MockRecognition.instances.length = 0
+  const provider = new BrowserSpeechProvider(speechTarget(), 'en-US')
+  const controller = new PresentationSessionController('one two three four', 'session-lang', provider, 'en-GB')
+  await controller.start()
+  const rec = MockRecognition.instances[0]
+  assert.equal(rec.lang, 'en-GB')
+  rec.onstart?.()
+  // Chromium often emits confidence: 0 on interim hypotheses.
+  rec.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'one two', confidence: 0 } }] })
+  assert.equal(controller.snapshot.alignment.tentativeCursor, 2)
+  assert.equal(controller.snapshot.alignment.committedCursor, 0)
+  assert.equal(controller.engine.lifecycle.snapshot().segments[0].language, 'en-GB')
+  // A final result with confidence 0 must still be gated and not commit.
+  rec.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'one two', confidence: 0 } }] })
+  assert.equal(controller.snapshot.alignment.committedCursor, 0)
+  assert.equal(controller.snapshot.alignment.status, 'low-confidence')
+  controller.dispose()
+})
+
+test('abort cancels a pending serialized start and finish settles immediately when paused', async () => {
+  globalThis.window = { setInterval, clearInterval }
+  const { PresentationSessionController } = await load('src/features/presentation/usePresentationSession.ts')
+  MockRecognition.instances.length = 0
+  const provider = new BrowserSpeechProvider(speechTarget())
+  const start1 = provider.start({ onResult: () => {} })
+  await start1
+  const start2 = provider.start({ onResult: () => {} })
+  provider.abort()
+  await start2
+  assert.equal(MockRecognition.instances.length, 1)
+
+  const controller = new PresentationSessionController('one two three', 'session-paused-finish', new BrowserSpeechProvider(speechTarget()))
+  await controller.start()
+  MockRecognition.instances[1].onstart?.()
+  controller.pause()
+  assert.equal(controller.snapshot.status, 'paused')
+  const startedAt = Date.now()
+  const finished = await controller.finish(1200)
+  assert.ok(Date.now() - startedAt < 200)
+  assert.equal(finished.status, 'stopped')
+  controller.dispose()
+})
+
+test('classifies no-speech, network, and language-not-supported browser errors truthfully', async () => {
+  MockRecognition.instances.length = 0
+  const provider = new BrowserSpeechProvider(speechTarget())
+  const errors = []
+  for (const [rawError, expectedCode, expectedRecoverable] of [
+    ['no-speech', 'no-speech', true],
+    ['network', 'network', true],
+    ['language-not-supported', 'language-not-supported', false],
+  ]) {
+    await provider.start({ onResult: () => {}, onError: (error) => errors.push(error) })
+    const rec = MockRecognition.instances[MockRecognition.instances.length - 1]
+    rec.onerror?.({ error: rawError })
+    assert.equal(errors[errors.length - 1].code, expectedCode)
+    assert.equal(errors[errors.length - 1].recoverable, expectedRecoverable)
+  }
+})

@@ -61,12 +61,17 @@ export function loadSettings(): Settings {
     if (!saved) return defaultSettings
     const parsed: unknown = JSON.parse(saved)
     if (!isRecord(parsed)) return defaultSettings
-    const settings = { ...defaultSettings, ...parsed }
+    const migratedLanguage =
+      !('speechLanguage' in parsed) || parsed.speechLanguage === undefined
+        ? defaultSettings.speechLanguage
+        : parsed.speechLanguage
+    const settings = { ...defaultSettings, ...parsed, speechLanguage: migratedLanguage }
     if (!Number.isFinite(settings.fontSize) || settings.fontSize < 24 || settings.fontSize > 48 ||
       !Number.isFinite(settings.pace) || settings.pace < 0.7 || settings.pace > 1.5 ||
       !['dark', 'light'].includes(settings.theme) ||
+      typeof settings.speechLanguage !== 'string' || !settings.speechLanguage.trim() ||
       !['autoScroll', 'reduceMotion', 'highContrast', 'showTranscript', 'keepScreenAwake'].every((key) => typeof settings[key as keyof Settings] === 'boolean')) return defaultSettings
-    return settings as Settings
+    return { ...settings, speechLanguage: settings.speechLanguage.trim() } as Settings
   } catch {
     return defaultSettings
   }

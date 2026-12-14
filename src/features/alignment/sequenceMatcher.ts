@@ -39,81 +39,90 @@ type Candidate = MatchCandidate & {
   deletionCount: number
   substitutionCount: number
   exactCount: number
+  alignmentKey: string
 }
 
-function isFiller(word: TranscriptWord, fillers: ReadonlySet<string>): boolean {
-  return fillers.has(word.normalized)
-}
+const CHOICE_DELETE = 0
+const CHOICE_DIAG = 1
+const CHOICE_INSERT = 2
+const DELETION_COST = 0.3
+const SUBSTITUTION_COST = 1.25
 
-function alignCandidate(document: ScriptDocument, transcript: readonly TranscriptWord[], start: number, end: number, fillers: ReadonlySet<string>, cursor: number): Candidate {
-  const script = document.tokens.slice(start, end)
+function alignCandidate(
+  document: ScriptDocument,
+  transcript: readonly TranscriptWord[],
+  insertCosts: Float64Array,
+  start: number,
+  end: number,
+  cursor: number,
+): Candidate {
+  const scriptLength = end - start
   const rows = transcript.length + 1
-  const columns = script.length + 1
-  const costs = Array.from({ length: rows }, () => Array<number>(columns).fill(0))
-  const choices = Array.from({ length: rows }, () => Array<'diag' | 'insert' | 'delete'>(columns).fill('diag'))
-  const insertionCost = (word: TranscriptWord) => isFiller(word, fillers) ? 0.15 : 0.9
-  const deletionCost = 0.3
-  const substitutionCost = 1.25
+  const columns = scriptLength + 1
+  const costs = new Float64Array(rows * columns)
+  const choices = new Uint8Array(rows * columns)
 
   for (let column = 1; column < columns; column++) {
-    costs[0][column] = costs[0][column - 1] + deletionCost
-    choices[0][column] = 'delete'
+    costs[column] = costs[column - 1] + DELETION_COST
+    choices[column] = CHOICE_DELETE
   }
   for (let row = 1; row < rows; row++) {
-    costs[row][0] = costs[row - 1][0] + insertionCost(transcript[row - 1])
-    choices[row][0] = 'insert'
+    costs[row * columns] = costs[(row - 1) * columns] + insertCosts[row - 1]
+    choices[row * columns] = CHOICE_INSERT
   }
 
   for (let row = 1; row < rows; row++) {
+    const wordNorm = transcript[row - 1].normalized
+    const wordInsertCost = insertCosts[row - 1]
+    const rowOffset = row * columns
+    const prevRowOffset = (row - 1) * columns
     for (let column = 1; column < columns; column++) {
-      const word = transcript[row - 1]
-      const token = script[column - 1]
-      const diagonal = costs[row - 1][column - 1] + (word.normalized === token.normalized ? 0 : substitutionCost)
-      const insert = costs[row - 1][column] + insertionCost(word)
-      const deleteScript = costs[row][column - 1] + deletionCost
-      const options: Array<[number, 'diag' | 'insert' | 'delete', number]> = [
-        [diagonal, 'diag', 1],
-        [deleteScript, 'delete', 0],
-        [insert, 'insert', 2],
-      ]
-      options.sort((a, b) => a[0] - b[0] || a[2] - b[2])
-      costs[row][column] = options[0][0]
-      choices[row][column] = options[0][1]
+      const tokenNorm = document.tokens[start + column - 1].normalized
+      const diagonal = costs[prevRowOffset + column - 1] + (wordNorm === tokenNorm ? 0 : SUBSTITUTION_COST)
+      const insert = costs[prevRowOffset + column] + wordInsertCost
+      const deleteScript = costs[rowOffset + column - 1] + DELETION_COST
+      let bestCost = deleteScript
+      let bestChoice = CHOICE_DELETE
+      if (diagonal < bestCost) { bestCost = diagonal; bestChoice = CHOICE_DIAG }
+      if (insert < bestCost) { bestCost = insert; bestChoice = CHOICE_INSERT }
+      costs[rowOffset + column] = bestCost
+      choices[rowOffset + column] = bestChoice
     }
   }
 
   const operations: MatchOperation[] = []
   const evidence: MatchEvidence[] = []
   let row = transcript.length
-  let column = script.length
+  let column = scriptLength
   let insertionCount = 0
   let deletionCount = 0
   let substitutionCount = 0
   let exactCount = 0
   while (row > 0 || column > 0) {
-    const choice = choices[row][column]
-    if (choice === 'diag' && row > 0 && column > 0) {
+    const choice = choices[row * columns + column]
+    if (choice === CHOICE_DIAG && row > 0 && column > 0) {
       const transcriptIndex = row - 1
       const scriptIndex = start + column - 1
       const exact = transcript[transcriptIndex].normalized === document.tokens[scriptIndex].normalized
-      const cost = exact ? 0 : substitutionCost
+      const cost = exact ? 0 : SUBSTITUTION_COST
       operations.push({ operation: exact ? 'match' : 'substitute', transcriptWordIndex: transcriptIndex, scriptTokenIndex: scriptIndex, cost })
-      if (exact) exactCount += 1
-      else {
+      if (exact) {
+        exactCount += 1
+        evidence.push({ transcriptWordIndex: transcriptIndex, scriptTokenIndex: scriptIndex, operation: 'match', cost })
+      } else {
         substitutionCount += 1
         evidence.push({ transcriptWordIndex: transcriptIndex, scriptTokenIndex: scriptIndex, operation: 'substitute', cost })
       }
-      if (exact) evidence.push({ transcriptWordIndex: transcriptIndex, scriptTokenIndex: scriptIndex, operation: 'match', cost })
       row -= 1
       column -= 1
-    } else if (choice === 'delete' && column > 0) {
+    } else if (choice === CHOICE_DELETE && column > 0) {
       const scriptIndex = start + column - 1
-      operations.push({ operation: 'delete', transcriptWordIndex: null, scriptTokenIndex: scriptIndex, cost: deletionCost })
+      operations.push({ operation: 'delete', transcriptWordIndex: null, scriptTokenIndex: scriptIndex, cost: DELETION_COST })
       deletionCount += 1
       column -= 1
     } else if (row > 0) {
       const transcriptIndex = row - 1
-      const cost = insertionCost(transcript[transcriptIndex])
+      const cost = insertCosts[transcriptIndex]
       operations.push({ operation: 'insert', transcriptWordIndex: transcriptIndex, scriptTokenIndex: null, cost })
       insertionCount += 1
       row -= 1
@@ -129,10 +138,17 @@ function alignCandidate(document: ScriptDocument, transcript: readonly Transcrip
   }
   const denominator = exactCount + substitutionCount + (insertionCount * 0.5) + (deletionCount * 0.5)
   const confidence = denominator === 0 ? 0 : exactCount / denominator
-  const matchedIndices = evidence.map((item) => item.scriptTokenIndex)
-  const suggestedCursor = matchedIndices.length ? Math.max(...matchedIndices) + 1 : start
-  const endTokenIndex = matchedIndices.length ? Math.max(...matchedIndices) + 1 : start
-  const score = costs[transcript.length][script.length] - (trailingDeletes * deletionCost) - (exactCount * 0.5) + (Math.abs(start - cursor) * 0.25)
+  let maxMatchedIndex = -1
+  for (let i = 0; i < evidence.length; i++) {
+    if (evidence[i].scriptTokenIndex > maxMatchedIndex) maxMatchedIndex = evidence[i].scriptTokenIndex
+  }
+  const suggestedCursor = maxMatchedIndex >= 0 ? maxMatchedIndex + 1 : start
+  const endTokenIndex = maxMatchedIndex >= 0 ? maxMatchedIndex + 1 : start
+  const totalCost = costs[transcript.length * columns + scriptLength]
+  const score = totalCost - (trailingDeletes * DELETION_COST) - (exactCount * 0.5) + (Math.abs(start - cursor) * 0.25)
+  const alignmentKey = evidence.length === 0
+    ? 'none'
+    : `${suggestedCursor}|${evidence.map((e) => `${e.operation}:${e.scriptTokenIndex}:${e.transcriptWordIndex}`).join(',')}`
   return {
     startTokenIndex: start,
     endTokenIndex,
@@ -145,6 +161,7 @@ function alignCandidate(document: ScriptDocument, transcript: readonly Transcrip
     deletionCount,
     substitutionCount,
     exactCount,
+    alignmentKey,
   }
 }
 
@@ -165,18 +182,28 @@ export function matchTranscript(document: ScriptDocument, input: string | readon
     return freeze({ transcript: [...transcript], scriptRange: [cursor, cursor], suggestedCursor: cursor, score: 0, confidence: 0, ambiguous: false, candidates: [], evidence: [], operations: [], insertionCount: 0, deletionCount: 0, substitutionCount: 0 })
   }
 
+  const insertCosts = new Float64Array(transcript.length)
+  for (let i = 0; i < transcript.length; i++) insertCosts[i] = fillers.has(transcript[i].normalized) ? 0.15 : 0.9
+
   const firstStart = Math.max(0, cursor - windowBack)
   const lastStart = Math.min(document.tokens.length - 1, cursor + windowForward)
   const candidates: Candidate[] = []
   for (let start = firstStart; start <= lastStart; start++) {
     const end = Math.min(document.tokens.length, start + windowForward)
-    candidates.push(alignCandidate(document, transcript, start, end, fillers, cursor))
+    candidates.push(alignCandidate(document, transcript, insertCosts, start, end, cursor))
   }
   candidates.sort((a, b) => a.score - b.score || b.exactCount - a.exactCount || a.startTokenIndex - b.startTokenIndex)
-  const best = candidates[0]
-  const second = candidates[1]
+  const distinctCandidates: Candidate[] = []
+  const seenAlignments = new Set<string>()
+  for (const candidate of candidates) {
+    if (seenAlignments.has(candidate.alignmentKey)) continue
+    seenAlignments.add(candidate.alignmentKey)
+    distinctCandidates.push(candidate)
+  }
+  const best = distinctCandidates[0]
+  const second = distinctCandidates[1]
   const ambiguous = Boolean(second && Math.abs(second.score - best.score) <= 0.25 && second.exactCount === best.exactCount)
-  const publicCandidates = candidates.slice(0, 3).map(({ startTokenIndex, endTokenIndex, score, confidence, evidence }) => ({ startTokenIndex, endTokenIndex, score, confidence, evidence }))
+  const publicCandidates = distinctCandidates.slice(0, 3).map(({ startTokenIndex, endTokenIndex, score, confidence, evidence }) => ({ startTokenIndex, endTokenIndex, score, confidence, evidence }))
   return freeze({
     transcript: [...transcript],
     scriptRange: [best.startTokenIndex, best.endTokenIndex],

@@ -60,3 +60,24 @@ test('preserves configurable filler behavior', () => {
   assert.equal(result.insertionCount, 1)
   assert.ok(result.confidence < 1)
 })
+
+test('deduplicates identical alignment evidence from shifted window starts without suppressing genuine ambiguity', () => {
+  const skippedLead = matchTranscript(prepare('alpha beta gamma delta'), 'gamma delta', { cursor: 0, windowBack: 2, windowForward: 6 })
+  assert.equal(skippedLead.ambiguous, false)
+  assert.equal(skippedLead.suggestedCursor, 4)
+  assert.deepEqual(skippedLead.evidence.map((item) => item.scriptTokenIndex), [2, 3])
+  assert.ok(skippedLead.candidates.length >= 1)
+  assert.equal(
+    new Set(skippedLead.candidates.map((candidate) => candidate.evidence.map((item) => `${item.operation}:${item.scriptTokenIndex}`).join(','))).size,
+    skippedLead.candidates.length,
+  )
+
+  const repeatedSections = prepare('we begin now and cover first topic then pause then we begin now with second topic')
+  const ambiguous = matchTranscript(repeatedSections, 'we begin now', { cursor: 5, windowBack: 8, windowForward: 10 })
+  assert.equal(ambiguous.ambiguous, true)
+  assert.equal(ambiguous.candidates.length >= 2, true)
+  assert.notEqual(
+    ambiguous.candidates[0].evidence.map((item) => item.scriptTokenIndex).join(','),
+    ambiguous.candidates[1].evidence.map((item) => item.scriptTokenIndex).join(','),
+  )
+})

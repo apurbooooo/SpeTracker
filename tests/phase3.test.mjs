@@ -29,10 +29,14 @@ test('adapter ignores empty results and duplicate finals', () => {
   assert.equal(adapter.adapt({ runId: 'test-run', resultIndex: 0, text: 'done', kind: 'final' }), null)
 })
 
-test('support detection is truthful when the API is absent', () => {
-  const support = detectSpeechSupport({})
-  assert.equal(support.supported, false)
-  assert.match(support.reason, /does not expose/i)
+test('support detection is truthful when the API is absent and conditional when exposed', () => {
+  const unsupported = detectSpeechSupport({})
+  assert.equal(unsupported.supported, false)
+  assert.equal(unsupported.processingLocality, 'unknown')
+  assert.match(unsupported.reason, /does not expose/i)
+  const supported = detectSpeechSupport({ SpeechRecognition: class {} })
+  assert.equal(supported.supported, true)
+  assert.equal(supported.processingLocality, 'conditional')
 })
 
 test('fake provider only emits while explicitly started', async () => {

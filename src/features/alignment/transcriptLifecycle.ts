@@ -113,6 +113,7 @@ export class TranscriptLifecycle {
   private readonly pendingSequences: number[] = []
   private readonly seenKeys = new Set<string>()
   private expectedSequence = 0
+  private cachedSnapshot: TranscriptLifecycleSnapshot | null = null
 
   constructor(sessionId: string) {
     if (!sessionId.trim()) throw new Error('sessionId is required')
@@ -122,25 +123,42 @@ export class TranscriptLifecycle {
   get sessionId(): string { return this.session }
 
   ingest(input: unknown): TranscriptLifecycleUpdate {
+    return this.ingestInternal(input, true)
+  }
+
+  ingestWithoutSnapshot(input: unknown): Pick<TranscriptLifecycleUpdate, 'accepted' | 'reason' | 'emitted'> {
+    return this.ingestInternal(input, false)
+  }
+
+  latestInterimSegment(): TranscriptSegment | undefined {
+    let latest: TranscriptSegment | undefined
+    for (const segment of this.segmentsById.values()) {
+      if (segment.kind !== 'interim') continue
+      if (!latest || (segment.receiveSequence ?? -1) > (latest.receiveSequence ?? -1)) latest = segment
+    }
+    return latest
+  }
+
+  private ingestInternal(input: unknown, includeSnapshot: boolean): TranscriptLifecycleUpdate {
     let event: TranscriptEvent
     try {
       event = validateTranscriptEvent(input)
     } catch {
-      return this.update(false, 'invalid-event', [], [], null)
+      return this.update(false, 'invalid-event', [], [], null, includeSnapshot)
     }
-    if (event.sessionId !== this.session) return this.update(false, 'session-mismatch', [], [], null)
+    if (event.sessionId !== this.session) return this.update(false, 'session-mismatch', [], [], null, includeSnapshot)
 
     const key = this.eventKey(event)
     if (this.seenKeys.has(key) || this.pendingEventKeys.has(key)) {
-      return this.update(false, 'duplicate-event', [], [], this.currentGap())
+      return this.update(false, 'duplicate-event', [], [], this.currentGap(), includeSnapshot)
     }
     if (event.receiveSequence !== undefined) {
       const pending = this.pending.get(event.receiveSequence)
-      if (pending) return this.update(false, 'sequence-collision', [], [], this.currentGap())
-      if (event.receiveSequence < this.expectedSequence) return this.update(false, 'sequence-regression', [], [], null)
+      if (pending) return this.update(false, 'sequence-collision', [], [], this.currentGap(), includeSnapshot)
+      if (event.receiveSequence < this.expectedSequence) return this.update(false, 'sequence-regression', [], [], null, includeSnapshot)
       if (event.receiveSequence > this.expectedSequence) {
         this.buffer(event, key)
-        return this.update(true, 'accepted', [], [], this.makeGap(this.expectedSequence, event.receiveSequence - 1))
+        return this.update(true, 'accepted', [], [], this.makeGap(this.expectedSequence, event.receiveSequence - 1), includeSnapshot)
       }
 
       const emitted: TranscriptEvent[] = []
@@ -152,25 +170,27 @@ export class TranscriptLifecycle {
         this.seenKeys.add(key)
       }
       this.expectedSequence += 1
+      this.cachedSnapshot = null
       this.drain(emitted, rejected)
-      return this.update(reason === null, reason ?? 'accepted', emitted, rejected, this.currentGap())
+      return this.update(reason === null, reason ?? 'accepted', emitted, rejected, this.currentGap(), includeSnapshot)
     }
 
     const reason = this.applicationRejection(event)
-    if (reason) return this.update(false, reason, [], [], null)
+    if (reason) return this.update(false, reason, [], [], null, includeSnapshot)
     const emitted = [this.apply(event)]
     this.seenKeys.add(key)
-    return this.update(true, 'accepted', emitted, [], null)
+    return this.update(true, 'accepted', emitted, [], null, includeSnapshot)
   }
 
   recoverSequenceGap(): TranscriptLifecycleUpdate {
     const next = peekMinHeap(this.pendingSequences, this.pending)
-    if (next === undefined) return this.update(false, 'sequence-regression', [], [], null)
+    if (next === undefined) return this.update(false, 'sequence-regression', [], [], null, true)
     this.expectedSequence = next
+    this.cachedSnapshot = null
     const emitted: TranscriptEvent[] = []
     const rejected: TranscriptBufferedRejection[] = []
     this.drain(emitted, rejected)
-    return this.update(true, 'accepted', emitted, rejected, this.currentGap())
+    return this.update(true, 'accepted', emitted, rejected, this.currentGap(), true)
   }
 
   reset(sessionId = this.session): TranscriptLifecycleSnapshot {
@@ -182,12 +202,14 @@ export class TranscriptLifecycle {
     this.pendingSequences.length = 0
     this.seenKeys.clear()
     this.expectedSequence = 0
+    this.cachedSnapshot = null
     return this.snapshot()
   }
 
   snapshot(): TranscriptLifecycleSnapshot {
+    if (this.cachedSnapshot) return this.cachedSnapshot
     const segments = Object.freeze([...this.segmentsById.values()])
-    return Object.freeze({
+    this.cachedSnapshot = Object.freeze({
       sessionId: this.session,
       expectedReceiveSequence: this.expectedSequence,
       sealedSegmentIds: Object.freeze([...this.sealed]),
@@ -195,6 +217,7 @@ export class TranscriptLifecycle {
       bufferedCount: this.pending.size,
       sequenceGap: this.currentGap(),
     })
+    return this.cachedSnapshot
   }
 
   private eventKey(event: TranscriptEvent): string {
@@ -205,6 +228,7 @@ export class TranscriptLifecycle {
     this.pending.set(event.receiveSequence!, event)
     this.pendingEventKeys.add(key)
     pushMinHeap(this.pendingSequences, event.receiveSequence!)
+    this.cachedSnapshot = null
   }
 
   private applicationRejection(event: TranscriptEvent): 'stale-revision' | 'sealed-segment' | 'revision-conflict' | null {
@@ -242,6 +266,7 @@ export class TranscriptLifecycle {
     if (event.kind === 'retract') this.segmentsById.delete(event.segmentId)
     else this.segmentsById.set(event.segmentId, event)
     if (event.kind === 'final') this.sealed.add(event.segmentId)
+    this.cachedSnapshot = null
     return event
   }
 
@@ -260,6 +285,7 @@ export class TranscriptLifecycle {
     emitted: readonly TranscriptEvent[],
     rejectedBuffered: readonly TranscriptBufferedRejection[],
     sequenceGap: readonly [number, number] | null,
+    includeSnapshot = true,
   ): TranscriptLifecycleUpdate {
     return Object.freeze({
       accepted,
@@ -268,7 +294,7 @@ export class TranscriptLifecycle {
       rejectedBuffered: Object.freeze([...rejectedBuffered]),
       bufferedCount: this.pending.size,
       sequenceGap: sequenceGap ? this.makeGap(sequenceGap[0], sequenceGap[1]) : null,
-      snapshot: this.snapshot(),
+      snapshot: includeSnapshot ? this.snapshot() : undefined as unknown as TranscriptLifecycleSnapshot,
     })
   }
 }

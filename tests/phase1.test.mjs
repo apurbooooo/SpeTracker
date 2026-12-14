@@ -62,6 +62,32 @@ test('malformed stored scripts, workspace, and settings use safe defaults', () =
   assert.ok(storage.loadScripts().length > 0)
   assert.deepEqual(storage.loadWorkspace(), { selectedId: null, drafts: {} })
   assert.equal(storage.loadSettings().pace, 1)
+  localStorage.setItem('spetracker:settings', JSON.stringify({
+    fontSize: 40,
+    pace: 1.3,
+    theme: 'light',
+    autoScroll: false,
+    reduceMotion: true,
+    highContrast: true,
+    showTranscript: false,
+    keepScreenAwake: true,
+  }))
+  const migrated = storage.loadSettings()
+  assert.deepEqual(migrated, {
+    fontSize: 40,
+    pace: 1.3,
+    theme: 'light',
+    autoScroll: false,
+    reduceMotion: true,
+    highContrast: true,
+    showTranscript: false,
+    keepScreenAwake: true,
+    speechLanguage: 'en-US',
+  })
+  localStorage.setItem('spetracker:settings', JSON.stringify({ ...migrated, speechLanguage: '' }))
+  assert.equal(storage.loadSettings().fontSize, 32)
+  localStorage.setItem('spetracker:settings', JSON.stringify({ ...migrated, speechLanguage: 42 }))
+  assert.equal(storage.loadSettings().speechLanguage, 'en-US')
 })
 
 test('storage failures are reported as failures', () => {

@@ -47,7 +47,15 @@ export const defaultSettings: Settings = {
   highContrast: false,
   showTranscript: true,
   keepScreenAwake: false,
+  speechLanguage: 'en-US',
 }
+
+export const speechLanguageOptions: readonly { readonly code: string; readonly label: string }[] = [
+  { code: 'en-US', label: 'English (US)' },
+  { code: 'en-GB', label: 'English (UK)' },
+  { code: 'en-AU', label: 'English (Australia)' },
+  { code: 'en-IN', label: 'English (India)' },
+]
 
 export const demoTranscript = [
   'Good morning everyone, and thank you for being here.',

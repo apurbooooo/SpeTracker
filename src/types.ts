@@ -23,6 +23,7 @@ export type Settings = {
   highContrast: boolean
   showTranscript: boolean
   keepScreenAwake: boolean
+  speechLanguage: string
 }
 
 export type WordState = 'spoken' | 'current' | 'upcoming' | 'skipped'

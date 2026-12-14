@@ -4,6 +4,7 @@ import type {
   AlignmentDiagnostics,
   AlignmentOptions,
   AlignmentState,
+  MatchResult,
   ScriptDocument,
   TranscriptEvent,
   TranscriptLifecycleUpdate,
@@ -18,8 +19,9 @@ function freeze<T>(value: T): T {
 }
 
 const defaults = { windowBack: 24, windowForward: 64, tentativeConfidence: 0.3, commitConfidence: 0.62, backwardResyncConfidence: 0.85 } as const
+const BACKWARD_PARAGRAPH_WINDOW = 96
 
-type InterimHypothesis = { readonly anchor: number; readonly event: TranscriptEvent }
+type InterimHypothesis = { readonly anchor: number; readonly event: TranscriptEvent; readonly match: MatchResult }
 
 export class AdaptiveAlignmentEngine {
   readonly lifecycle: TranscriptLifecycle
@@ -45,7 +47,7 @@ export class AdaptiveAlignmentEngine {
   get currentState(): AlignmentState { return this.state }
 
   ingest(input: unknown): AlignmentState {
-    const update = this.lifecycle.ingest(input)
+    const update = this.lifecycle.ingestWithoutSnapshot(input)
     for (const event of update.emitted) this.processEvent(event)
     if (!update.accepted && update.reason !== 'duplicate-event' && update.emitted.length === 0) {
       this.state = freeze({ ...this.state, status: 'low-confidence', diagnostics: { ...this.state.diagnostics, message: `Transcript event rejected: ${update.reason}` } })
@@ -68,7 +70,7 @@ export class AdaptiveAlignmentEngine {
   private processEvent(event: TranscriptEvent): void {
     if (event.kind === 'retract') {
       this.interimHypotheses.delete(event.segmentId)
-      const remaining = this.lifecycle.snapshot().segments.filter((segment) => segment.kind === 'interim').sort((a, b) => (b.receiveSequence ?? -1) - (a.receiveSequence ?? -1))[0]
+      const remaining = this.lifecycle.latestInterimSegment()
       this.state = freeze({ ...this.state, tentativeCursor: this.state.committedCursor, currentTokenIndex: this.document.tokens.length ? Math.min(this.document.tokens.length - 1, this.state.committedCursor) : null, pendingSkips: [], lastMatch: null, status: 'tracking', diagnostics: { ...this.state.diagnostics, lastEvent: 'retract', pendingSkipCount: 0, message: 'Interim recognition retracted' } })
       if (remaining) this.processEvent(remaining)
       return
@@ -77,9 +79,26 @@ export class AdaptiveAlignmentEngine {
     const previous = this.state
     const activeHypothesis = this.interimHypotheses.get(event.segmentId)
     const anchor = activeHypothesis?.anchor ?? previous.tentativeCursor
-    const match = matchTranscript(this.document, event.text, { cursor: anchor, windowBack: this.options.windowBack, windowForward: this.options.windowForward, fillers: this.options.fillers })
+    let match = matchTranscript(this.document, event.text, { cursor: anchor, windowBack: this.options.windowBack, windowForward: this.options.windowForward, fillers: this.options.fillers })
     const recognitionConfidence = event.recognitionConfidence ?? 1
-    const combinedConfidence = match.confidence * recognitionConfidence
+    let combinedConfidence = match.confidence * recognitionConfidence
+
+    if (event.kind === 'final' && anchor > this.options.windowBack && (combinedConfidence < this.options.commitConfidence || match.ambiguous)) {
+      const searchCenter = Math.max(0, anchor - Math.floor(BACKWARD_PARAGRAPH_WINDOW / 2) - this.options.windowBack)
+      const fallback = matchTranscript(this.document, event.text, {
+        cursor: searchCenter,
+        windowBack: Math.floor(BACKWARD_PARAGRAPH_WINDOW / 2),
+        windowForward: Math.max(1, anchor - searchCenter),
+        fillers: this.options.fillers,
+      })
+      const fallbackExactCount = fallback.evidence.filter((item) => item.operation === 'match').length
+      const fallbackCombined = fallback.confidence * recognitionConfidence
+      if (!fallback.ambiguous && fallbackExactCount >= 2 && fallbackCombined >= this.options.backwardResyncConfidence && fallback.suggestedCursor < previous.committedCursor) {
+        match = fallback
+        combinedConfidence = fallbackCombined
+      }
+    }
+
     const hasEvidence = match.evidence.length > 0
     const exactScriptIndices = new Set(match.evidence.filter((item) => item.operation === 'match').map((item) => item.scriptTokenIndex))
     const forwardGap = hasEvidence && match.suggestedCursor > previous.committedCursor
@@ -92,22 +111,35 @@ export class AdaptiveAlignmentEngine {
     let confirmedSkips = [...previous.confirmedSkips]
     let message = event.kind === 'interim' ? 'Interim recognition is tentative' : 'Final transcript aligned'
     const recoveredSkips = event.kind === 'final' && !match.ambiguous && combinedConfidence >= this.options.commitConfidence ? confirmedSkips.filter((index) => exactScriptIndices.has(index)) : []
+    const onlySkippedRecovery = recoveredSkips.length > 0 && exactScriptIndices.size > 0 && [...exactScriptIndices].every((index) => confirmedSkips.includes(index))
 
     if (event.kind === 'interim') {
-      this.interimHypotheses.set(event.segmentId, { anchor, event })
-      if (combinedConfidence >= this.options.tentativeConfidence && !ignoredInterimReversal) tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor)
-      else if (ignoredInterimReversal) { tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor); message = 'Ignored interim reversal below committed progress' }
-      else { tentativeCursor = previous.tentativeCursor; status = 'low-confidence'; message = 'Interim recognition below confidence gate' }
+      this.interimHypotheses.set(event.segmentId, { anchor, event, match })
+      if (match.ambiguous) {
+        tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor)
+        status = 'low-confidence'
+        message = 'Interim recognition was ambiguous'
+      } else if (combinedConfidence >= this.options.tentativeConfidence && !ignoredInterimReversal) {
+        tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor)
+      } else if (ignoredInterimReversal) {
+        tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor)
+        message = 'Ignored interim reversal below committed progress'
+      } else {
+        tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor)
+        status = 'low-confidence'
+        message = 'Interim recognition below confidence gate'
+      }
     } else if (match.ambiguous) {
       this.interimHypotheses.delete(event.segmentId)
       status = 'low-confidence'; tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor); message = 'Final transcript was ambiguous and was not committed'
     } else if (combinedConfidence >= this.options.commitConfidence && hasEvidence) {
       this.interimHypotheses.delete(event.segmentId)
-      if (recoveredSkips.length > 0) {
+      if (recoveredSkips.length > 0 && (match.suggestedCursor >= previous.committedCursor || onlySkippedRecovery)) {
         confirmedSkips = confirmedSkips.filter((index) => !recoveredSkips.includes(index)); message = 'Final transcript recovered previously skipped script tokens'
         if (match.suggestedCursor >= previous.committedCursor) { committedCursor = match.suggestedCursor; tentativeCursor = Math.max(previous.tentativeCursor, match.suggestedCursor) }
       } else if (match.suggestedCursor < previous.committedCursor && combinedConfidence >= this.options.backwardResyncConfidence) {
         committedCursor = match.suggestedCursor; tentativeCursor = match.suggestedCursor; status = 'resyncing'; message = 'Final transcript resynchronized to an earlier script section'
+        confirmedSkips = confirmedSkips.filter((index) => index < committedCursor && !exactScriptIndices.has(index))
       } else if (match.suggestedCursor >= previous.committedCursor) {
         committedCursor = match.suggestedCursor; tentativeCursor = Math.max(previous.tentativeCursor, match.suggestedCursor); confirmedSkips = Array.from(new Set([...confirmedSkips, ...forwardGap])).sort((a, b) => a - b)
       } else { status = 'low-confidence'; message = 'Backward final result did not pass resynchronization gate' }
@@ -123,8 +155,8 @@ export class AdaptiveAlignmentEngine {
   private recomputeTentativeCursor(base: number): number {
     let cursor = base
     for (const hypothesis of this.interimHypotheses.values()) {
-      const match = matchTranscript(this.document, hypothesis.event.text, { cursor: hypothesis.anchor, windowBack: this.options.windowBack, windowForward: this.options.windowForward, fillers: this.options.fillers })
-      if (!match.ambiguous && match.confidence * (hypothesis.event.recognitionConfidence ?? 1) >= this.options.tentativeConfidence && match.suggestedCursor >= base) cursor = Math.max(cursor, match.suggestedCursor)
+      const { match, event } = hypothesis
+      if (!match.ambiguous && match.confidence * (event.recognitionConfidence ?? 1) >= this.options.tentativeConfidence && match.suggestedCursor >= base) cursor = Math.max(cursor, match.suggestedCursor)
     }
     return cursor
   }

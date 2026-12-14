@@ -1,48 +1,82 @@
-<<<<<<< HEAD
 # SpeTracker
 
-SpeTracker is a polished frontend-only teleprompter prototype for presenters who want to keep their place without losing their voice. The interface moves between a warm editorial marketing page and a deep charcoal presentation workspace with mint spoken states, a lime current-word cue, and a clearly labeled local demo mode.
+SpeTracker is a real-time, adaptive teleprompter built with React, TypeScript, and Vite. A presenter prepares a script locally, starts a live presentation session (where supported by the browser), and the application tracks spoken progress against the script using a provider-independent alignment engine—highlighting spoken words, the current reading position, upcoming words, and confirmed skips while tolerating hesitations, repetitions, extra speech, and backward restarts.
 
-## What is included
+## Existing features
 
-The project includes a landing page, dashboard, script editor, presentation studio, sample session summary, settings, and about view. The experience is navigable without a backend: scripts and preferences are saved in `localStorage`, sample content can be loaded into the editor, and the presentation studio can simulate both a natural rehearsal and a skipped-words study.
+- **Multi-view frontend workspace**: Landing page (`/`), workspace overview (`/dashboard`), distraction-free script editor (`/editor`), presentation studio (`/studio`), session summary (`/summary`), settings (`/settings`), and about page (`/about`).
+- **Local persistence**: Scripts, drafts, and user preferences are stored locally in `localStorage` (`src/lib/storage.ts`, `src/lib/scriptWorkspace.ts`).
+- **Presentation Studio**: Fullscreen-oriented reading surface with adjustable font size, light/dark themes, high-contrast mode, reduced-motion support, active listening timer, live transcript preview, and explicit `Start listening`, `Pause`, `Resume`, `Stop`, and `End session` controls.
+- **No-microphone demo fallback**: A clearly labeled timed demo mode in the Studio (`src/lib/demoEngine.ts`, `src/features/presentation/studioModel.ts`) that advances at a configurable reading pace without requesting microphone permission.
 
-The microphone, transcript, waveform, timers, and word-state transitions in the presentation studio are prepared UI concepts driven by local mock data. The prototype never requests microphone permission, does not perform speech recognition, and does not send script or voice data to an AI service.
+## Architecture
 
-## Local development
+### Phase 2 — Adaptive alignment engine (`src/features/alignment/`)
+
+Pure TypeScript with no React, browser, microphone, storage, or network dependencies:
+
+- **Tokenizer & normalizer** (`tokenizer.ts`, `normalizer.ts`): Preserves exact UTF-16 source offsets for UI rendering while normalizing comparison forms (including contractions, hyphenated compounds, decimals, and Unicode/Bengali script boundaries). Note: Unicode tokenization does not provide speech recognition for Bengali.
+- **Transcript lifecycle** (`transcriptLifecycle.ts`): Validates provider-neutral `TranscriptEvent` inputs, tracks monotonic segment revisions, seals finalized segments, supports interim retraction, and buffers out-of-order sequenced events with explicit gap detection and recovery.
+- **Deterministic local matcher** (`sequenceMatcher.ts`): Bounded weighted dynamic-programming matcher around the current cursor distinguishing exact matches, substitutions, extra speech (insertions), filler hesitations (`um`, `uh`, `erm`, `hmm`), and skipped script tokens (deletions), with positional ambiguity detection.
+- **Adaptive engine** (`alignmentEngine.ts`): Maintains immutable `AlignmentState` separating `tentativeCursor` (from interim hypotheses) and `committedCursor` (from qualifying high-confidence, non-ambiguous finals), tracking `pendingSkips` / `confirmedSkips`, skip recovery on exact matches, and backward resynchronization.
+
+### Phase 3 — Speech recognition integration (`src/features/speech/`, `src/features/presentation/`)
+
+- **`SpeechProvider` contract** (`src/features/speech/types.ts`): Provider-independent interface (`support`, `start(handlers, options)`, `stop()`, `abort()`) decoupling recognition engines from transcript adaptation and alignment.
+- **`BrowserSpeechProvider`** (`src/features/speech/browserSpeechProvider.ts`): Feature-detects `SpeechRecognition` / `webkitSpeechRecognition`, configures recognition language (`lang`), serializes recognizer runs with run-ID and stale-callback fencing, handles startup/stop/abort errors safely, and never requests microphone access on load.
+- **`TranscriptAdapter`** (`src/features/speech/transcriptAdapter.ts`): Converts `ProviderSpeechEvent`s into provider-neutral `TranscriptEvent`s with run-scoped segment IDs, monotonic revisions, duplicate suppression, language metadata, and receive sequences.
+- **`PresentationSessionController` & `usePresentationSession`** (`src/features/presentation/usePresentationSession.ts`): Coordinates one prepared script, `AdaptiveAlignmentEngine`, `TranscriptAdapter`, and `SpeechProvider` with active-listening timing, generation fencing, and bounded graceful finish.
+
+## Browser compatibility
+
+- **Speech recognition requires the Web Speech API** (`SpeechRecognition` or `webkitSpeechRecognition`), exposed mainly in Chromium-based browsers (Chrome, Edge) depending on OS, permissions, and browser vendor service availability.
+- **Firefox (especially on Linux) and environments without the Web Speech API** receive a truthful unsupported-browser state (`status: 'unsupported'`) and can use the **no-microphone demo fallback** and script editing features.
+- Live browser speech recognition may transmit microphone audio to a browser/vendor remote recognition service. SpeTracker itself does not record, store, or upload raw audio.
+
+## Installation and development
+
+Requirements: Node.js 20+ and npm.
 
 ```bash
 npm install
 npm run dev
 ```
 
-Vite starts the development server at `http://localhost:3000`.
+Vite serves the app at `http://localhost:3000`.
 
-## Production build
+### Production build
 
 ```bash
 npm run build
 npm run preview
 ```
 
-The production files are emitted to `dist/` and can be served as a static site. The app uses relative client-side routes (`/`, `/dashboard`, `/editor`, `/studio`, `/summary`, `/settings`, `/about`); configure the host to fall back to `index.html` for those paths.
+Static assets are output to `dist/` for client-side routes (`/`, `/dashboard`, `/editor`, `/studio`, `/summary`, `/settings`, `/about`).
 
-## Project structure
+## Testing and verification
 
-- `src/App.tsx` — application shell, view navigation, reusable UI primitives, and the product views.
-- `src/data.ts` — sample scripts, transcript lines, default settings, and skipped-word mock data.
-- `src/lib/storage.ts` — localStorage persistence and script statistics.
-- `src/lib/demoEngine.ts` — deterministic word-state and sentence navigation helpers.
-- `src/styles.css` — design tokens, responsive layouts, interaction states, and reduced-motion rules.
-- `public/manus-routes.json` — route manifest for the managed preview.
+```bash
+npm test
+npx tsc -b --pretty false
+npm run build
+npm run benchmark
+git diff --check
+```
 
-## Design notes
+`npm test` runs deterministic Node tests (with mocked speech providers and fake recognizers):
 
-The visual language is an “Editorial Instrument”: Swiss editorial typography meets a quiet broadcast control room. The marketing experience uses warm paper and ink; the application uses near-black charcoal, soft white, mint, and the ownable Signal Lime `#D6F45B`. Motion is restrained and stateful, and `prefers-reduced-motion` is honored.
+- `tests/phase1.test.mjs` — storage, workspace drafts, script validation
+- `tests/alignment/tokenizer.test.mjs` — tokenization, offsets, normalization, spans
+- `tests/alignment/transcriptLifecycle.test.mjs` — event validation, sealing, buffering, out-of-order recovery
+- `tests/alignment/sequenceMatcher.test.mjs` — DP matching, fillers, skips, ambiguity
+- `tests/alignment/alignmentEngine.test.mjs` — confidence gates, skip recovery, resynchronization
+- `tests/phase3.test.mjs` — `TranscriptAdapter`, support detection, `FakeSpeechProvider`
+- `tests/phase3.lifecycle.test.mjs` — controller lifecycle, pause/resume, stale-callback fencing, graceful stop
+- `tests/phase3-reliability.test.mjs` — interim/final corrections, distant anchors, concurrency, timeout cleanup
 
-## Future integration seam
+## Current limitations
 
-A future speech provider can replace the deterministic functions in `src/lib/demoEngine.ts` with an alignment stream while keeping the current `WordState` vocabulary (`spoken`, `current`, `upcoming`, `skipped`) and the Presentation Studio UI contract intact.
-=======
-# SpTracker
->>>>>>> origin/main
+- **No offline/on-device ASR is bundled yet**: Live speech relies on the browser's Web Speech API fallback. See [docs/engineering-audit.md](docs/engineering-audit.md) for the Sherpa-ONNX WebAssembly feasibility study and integration proposal.
+- **No real-microphone accuracy validation in CI**: Automated tests use deterministic mocked providers/recognizers and synthetic transcripts. Real-world microphone accuracy, Word Error Rate (WER), and vendor service latency vary by microphone, room acoustics, accent, and browser.
+- **English is the active target**: Recognition language is configurable (default `en-US`), while Bengali and mixed Bengali-English ASR are **not** implemented or validated (tokenizer Unicode support alone does not provide Bengali speech recognition).
+- **Unbounded session event history**: `TranscriptLifecycle` intentionally retains segment history across a session to preserve event/sequence invariants; very long multi-hour sessions have not been browser-profiled for memory ceiling.

@@ -6,6 +6,7 @@ import type { SpeechProvider, SpeechProviderError, SpeechProviderStatus } from '
 
 export type PresentationSessionStatus = 'idle' | 'starting' | 'listening' | 'paused' | 'stopping' | 'stopped' | 'error' | 'unsupported'
 export type PresentationSessionSnapshot = { readonly status: PresentationSessionStatus; readonly providerStatus: SpeechProviderStatus; readonly error: SpeechProviderError | null; readonly alignment: AlignmentState; readonly startedAt: number | null; readonly elapsedSeconds: number }
+export type PresentationSessionOptions = { readonly provider?: SpeechProvider; readonly language?: string }
 
 const STOP_GRACE_MS = 1000
 const FINISH_GRACE_MS = 1200
@@ -18,6 +19,7 @@ export class PresentationSessionController {
   private readonly listeners = new Set<() => void>()
   private timer: ReturnType<typeof setInterval> | null = null
   private stopDeadline: ReturnType<typeof setTimeout> | null = null
+  private finishDeadline: ReturnType<typeof setTimeout> | null = null
   private finishPromise: Promise<PresentationSessionSnapshot> | null = null
   private finishResolver: (() => void) | null = null
   private generation = 0
@@ -25,16 +27,28 @@ export class PresentationSessionController {
   private activeSince: number | null = null
   private accumulatedMs = 0
   private preserveOnStart = false
+  private language: string
 
-  constructor(text: string, private readonly sessionId: string, private readonly provider: SpeechProvider = new BrowserSpeechProvider()) {
+  constructor(
+    text: string,
+    private readonly sessionId: string,
+    private readonly provider: SpeechProvider = new BrowserSpeechProvider(),
+    language = 'en-US',
+  ) {
+    this.language = language.trim() || 'en-US'
     this.document = prepareScript(`script-${sessionId}`, `revision-${sessionId}`, text)
     this.engine = new AdaptiveAlignmentEngine(this.document, sessionId)
-    this.adapter = new TranscriptAdapter(sessionId)
+    this.adapter = new TranscriptAdapter(sessionId, provider.id ?? provider.support.providerId ?? 'browser-speech', this.language)
     this.snapshotValue = { status: provider.support.supported ? 'idle' : 'unsupported', providerStatus: 'idle', error: provider.support.supported ? null : { code: 'unsupported', message: provider.support.reason ?? 'Speech recognition is unsupported.', recoverable: false }, alignment: this.engine.currentState, startedAt: null, elapsedSeconds: 0 }
   }
 
   get snapshot(): PresentationSessionSnapshot { return this.snapshotValue }
   get supported(): boolean { return this.provider.support.supported }
+  setLanguage(language: string): void {
+    const normalized = language.trim() || 'en-US'
+    this.language = normalized
+    this.adapter.setLanguage(normalized)
+  }
   subscribe(listener: () => void): () => void { if (this.disposed) { this.disposed = false; this.reset() }; this.listeners.add(listener); return () => this.listeners.delete(listener) }
 
   async start(): Promise<void> {
@@ -66,14 +80,26 @@ export class PresentationSessionController {
   finish(timeoutMs = FINISH_GRACE_MS): Promise<PresentationSessionSnapshot> {
     if (this.finishPromise) return this.finishPromise
     if (!this.supported || this.disposed || this.snapshotValue.status === 'unsupported' || this.snapshotValue.status === 'idle' || this.snapshotValue.status === 'stopped') return Promise.resolve(this.snapshotValue)
-    this.preserveOnStart = false; this.stopTimer(); this.update({ status: 'stopping', providerStatus: 'stopping' })
+    this.preserveOnStart = false; this.stopTimer()
+    if (this.snapshotValue.status === 'paused' || this.snapshotValue.status === 'error') {
+      this.invalidateRun()
+      this.update({ status: 'stopped', providerStatus: 'stopped' })
+      return Promise.resolve(this.snapshotValue)
+    }
+    this.update({ status: 'stopping', providerStatus: 'stopping' })
     this.finishPromise = new Promise<PresentationSessionSnapshot>((resolve) => {
       let settled = false
-      const settle = () => { if (settled) return; settled = true; if (this.stopDeadline) clearTimeout(this.stopDeadline); this.stopDeadline = null; this.finishResolver = null; this.stopTimer(); this.update({ status: 'stopped', providerStatus: 'stopped' }); resolve(this.snapshotValue) }
+      const settle = () => {
+        if (settled) return; settled = true
+        this.clearDeadlines()
+        this.finishResolver = null
+        this.finishPromise = null
+        this.stopTimer()
+        this.update({ status: 'stopped', providerStatus: 'stopped' })
+        resolve(this.snapshotValue)
+      }
       this.finishResolver = settle
-      const deadline = setTimeout(() => { this.provider.abort(); this.invalidateRun(); settle() }, timeoutMs)
-      const original = this.finishResolver
-      this.finishResolver = () => { clearTimeout(deadline); original?.() }
+      this.finishDeadline = setTimeout(() => { this.provider.abort(); this.invalidateRun(); settle() }, timeoutMs)
       this.provider.stop()
     })
     return this.finishPromise
@@ -81,11 +107,12 @@ export class PresentationSessionController {
 
   reset(): void {
     if (this.disposed) return
+    this.clearDeadlines()
     this.finishPromise = null; this.finishResolver = null; this.invalidateRun(); this.engine.reset(); this.adapter.reset(); this.accumulatedMs = 0; this.preserveOnStart = false
     this.update({ status: this.supported ? 'idle' : 'unsupported', providerStatus: 'idle', elapsedSeconds: 0, startedAt: null, error: null })
   }
 
-  dispose(): void { if (this.disposed) return; this.disposed = true; this.finishPromise = null; this.finishResolver = null; this.invalidateRun(); this.listeners.clear() }
+  dispose(): void { if (this.disposed) return; this.disposed = true; this.clearDeadlines(); this.finishPromise = null; this.finishResolver = null; this.invalidateRun(); this.listeners.clear() }
 
   private async beginRun(): Promise<void> {
     const generation = ++this.generation
@@ -112,22 +139,35 @@ export class PresentationSessionController {
           if (this.stopDeadline) clearTimeout(this.stopDeadline); this.stopDeadline = null
           this.update({ status: previous === 'paused' ? 'paused' : 'stopped', providerStatus: 'stopped' }); this.finishResolver?.()
         },
-      })
+      }, { language: this.language })
     } catch (error) {
       if (!current()) return
       this.stopTimer(); this.preserveOnStart = true; this.invalidateRun(); this.update({ status: 'error', providerStatus: 'error', error: { code: 'unknown', message: error instanceof Error ? error.message : 'Could not start speech recognition.', recoverable: true } })
     }
   }
 
-  private startTimer(): void { if (this.timer) clearInterval(this.timer); this.timer = setInterval(() => this.update({ elapsedSeconds: Math.floor((this.accumulatedMs + (this.activeSince === null ? 0 : Date.now() - this.activeSince)) / 1000) }), 1000) }
-  private stopTimer(): void { if (this.activeSince !== null) { this.accumulatedMs += Date.now() - this.activeSince; this.activeSince = null }; if (this.timer) clearInterval(this.timer); this.timer = null; this.update({ elapsedSeconds: Math.floor(this.accumulatedMs / 1000) }) }
-  private invalidateRun(): void { this.generation += 1; if (this.stopDeadline) clearTimeout(this.stopDeadline); this.stopDeadline = null; this.stopTimer(); this.provider.abort() }
+  private clearDeadlines(): void {
+    if (this.stopDeadline) clearTimeout(this.stopDeadline); this.stopDeadline = null
+    if (this.finishDeadline) clearTimeout(this.finishDeadline); this.finishDeadline = null
+  }
+  private startTimer(): void {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = setInterval(() => {
+      const elapsedSeconds = Math.floor((this.accumulatedMs + (this.activeSince === null ? 0 : Date.now() - this.activeSince)) / 1000)
+      if (elapsedSeconds !== this.snapshotValue.elapsedSeconds) this.update({ elapsedSeconds })
+    }, 1000)
+  }
+  private stopTimer(): void { if (this.activeSince !== null) { this.accumulatedMs += Date.now() - this.activeSince; this.activeSince = null }; if (this.timer) clearInterval(this.timer); this.timer = null; const elapsedSeconds = Math.floor(this.accumulatedMs / 1000); if (elapsedSeconds !== this.snapshotValue.elapsedSeconds) this.update({ elapsedSeconds }) }
+  private invalidateRun(): void { this.generation += 1; this.clearDeadlines(); this.stopTimer(); this.provider.abort() }
   private update(changes: Partial<PresentationSessionSnapshot>): void { this.snapshotValue = { ...this.snapshotValue, ...changes, alignment: this.engine.currentState }; if (!this.disposed) for (const listener of this.listeners) listener() }
 }
 
-export function usePresentationSession(text: string, provider?: SpeechProvider) {
+export function usePresentationSession(text: string, optionsOrProvider?: SpeechProvider | PresentationSessionOptions) {
+  const provider = optionsOrProvider && 'start' in optionsOrProvider ? optionsOrProvider : optionsOrProvider?.provider
+  const language = optionsOrProvider && !('start' in optionsOrProvider) ? optionsOrProvider.language : undefined
   const sessionId = useMemo(() => crypto.randomUUID(), [text])
-  const controller = useMemo(() => new PresentationSessionController(text, sessionId, provider), [text, sessionId, provider])
+  const controller = useMemo(() => new PresentationSessionController(text, sessionId, provider, language), [text, sessionId, provider])
+  useEffect(() => { if (language) controller.setLanguage(language) }, [controller, language])
   const [, forceUpdate] = useState(0)
   useEffect(() => controller.subscribe(() => forceUpdate((value) => value + 1)), [controller])
   useEffect(() => () => controller.dispose(), [controller])
