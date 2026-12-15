@@ -174,3 +174,37 @@ test('freezes lifecycle arrays, tuples, events, and rejection diagnostics', () =
   assert.ok(Object.isFrozen(rejection.rejectedBuffered[0]))
   assert.throws(() => { rejection.rejectedBuffered[0].reason = 'stale-revision' })
 })
+
+test('validates unsafe sequences and strips non-finite confidence without dropping the transcript', () => {
+  for (const receiveSequence of [-1, NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => validateTranscriptEvent(event({ receiveSequence })), /safe integer/)
+  }
+  for (const recognitionConfidence of [NaN, Infinity, -Infinity]) {
+    const sanitized = validateTranscriptEvent(event({ recognitionConfidence }))
+    assert.equal(sanitized.recognitionConfidence, undefined)
+    assert.equal(sanitized.text, 'hello')
+  }
+})
+
+test('duplicates at a different expected sequence consume the envelope without re-emitting', () => {
+  const lifecycle = new TranscriptLifecycle('session-1')
+  const first = event({ receiveSequence: 0 })
+  lifecycle.ingest(first)
+  lifecycle.ingest(event({ segmentId: 'third', receiveSequence: 2 }))
+  const duplicate = lifecycle.ingest({ ...first, receiveSequence: 1 })
+  assert.equal(duplicate.reason, 'duplicate-event')
+  assert.deepEqual(duplicate.emitted.map((item) => item.segmentId), ['third'])
+  assert.equal(duplicate.snapshot.expectedReceiveSequence, 3)
+})
+
+test('pending sequence capacity recovers the oldest gap and keeps buffered evidence', () => {
+  const lifecycle = new TranscriptLifecycle('session-1')
+  for (let sequence = 2; sequence < 33; sequence += 1) {
+    const buffered = lifecycle.ingest(event({ segmentId: `s-${sequence}`, receiveSequence: sequence }))
+    assert.ok(buffered.bufferedCount <= 31)
+  }
+  const recovered = lifecycle.ingest(event({ segmentId: 'last', receiveSequence: 33 }))
+  assert.deepEqual(recovered.recoveredSequenceGap, [0, 1])
+  assert.deepEqual(recovered.emitted.map((item) => item.receiveSequence), Array.from({ length: 32 }, (_, index) => index + 2))
+  assert.equal(recovered.bufferedCount, 0)
+})

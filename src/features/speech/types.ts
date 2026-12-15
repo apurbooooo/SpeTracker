@@ -26,7 +26,7 @@ export type ProviderSpeechEvent = {
   readonly providerTimestampMs?: number
 }
 
-export type SpeechProviderStatus = 'idle' | 'starting' | 'listening' | 'stopping' | 'stopped' | 'error'
+export type SpeechProviderStatus = 'idle' | 'starting' | 'listening' | 'stopping' | 'stopped' | 'error' | 'termination-unconfirmed'
 export type SpeechProviderErrorCode =
   | 'unsupported'
   | 'permission-denied'
@@ -55,6 +55,7 @@ export interface SpeechProvider {
   readonly support: SpeechSupport
   readonly id?: string
   start(handlers: SpeechProviderHandlers, options?: SpeechProviderOptions): Promise<void>
-  stop(): void
-  abort(): void
+  stop(graceMs?: number): void
+  /** Return a promise when provider shutdown is asynchronous. */
+  abort(): void | Promise<void>
 }

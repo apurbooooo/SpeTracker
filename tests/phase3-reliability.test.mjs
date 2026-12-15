@@ -69,7 +69,7 @@ class MockRecognition {
   constructor() { this.active = false; this.aborted = false; this.stopped = false; MockRecognition.instances.push(this) }
   start() { this.active = true; this.onstart?.() }
   stop() { this.stopped = true }
-  abort() { this.aborted = true }
+  abort() { this.aborted = true; this.active = false }
   emitEnd() { this.active = false; this.onend?.() }
   emitResult(text) { this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: text, confidence: 1 } }] }) }
 }
@@ -82,7 +82,7 @@ test('provider serializes replacement until delayed old recognizer end and fence
   const received = []
   await provider.start({ onResult: (event) => received.push(event) })
   const replacement = provider.start({ onResult: (event) => received.push({ replacement: true, ...event }) })
-  await new Promise((resolve) => setTimeout(resolve, 10))
+  await Promise.resolve()
   assert.equal(MockRecognition.instances.length, 1)
   MockRecognition.instances[0].emitResult('old')
   MockRecognition.instances[0].emitEnd()
@@ -90,18 +90,25 @@ test('provider serializes replacement until delayed old recognizer end and fence
   assert.equal(MockRecognition.instances.length, 2)
   MockRecognition.instances[0].emitResult('late old')
   MockRecognition.instances[1].emitResult('new')
-  assert.deepEqual(received.map((event) => event.text), ['old', 'new'])
+  assert.deepEqual(received.map((event) => event.text), ['new'])
 })
 
-test('provider recovers when replacement termination never arrives', async () => {
+test('provider recovers when replacement termination never arrives', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   MockRecognition.instances.length = 0
   const provider = new BrowserSpeechProvider(speechTarget())
   await provider.start({ onResult: () => {} })
-  await provider.start({ onResult: () => {} })
+  const replacement = provider.start({ onResult: () => {} })
+  await Promise.resolve()
+  assert.equal(MockRecognition.instances.length, 1)
+  assert.equal(MockRecognition.instances[0].aborted, true)
+  t.mock.timers.tick(350)
+  await replacement
   assert.equal(MockRecognition.instances.length, 2)
 })
 
-test('provider attempts abort cleanup when stop throws and reports the failure', async () => {
+test('provider reports failed abort and blocks replacement until the old recognizer ends', async () => {
+  MockRecognition.instances.length = 0
   class ThrowingRecognition extends MockRecognition {
     stop() { throw new Error('stop exploded') }
     abort() { throw new Error('abort exploded') }
@@ -112,6 +119,12 @@ test('provider attempts abort cleanup when stop throws and reports the failure',
   provider.stop()
   assert.equal(errors.length, 1)
   assert.match(errors[0].message, /abort also failed/i)
+  await assert.rejects(provider.start({ onResult: () => {} }), /abort also failed/i)
+  assert.equal(MockRecognition.instances.length, 1)
+  MockRecognition.instances[0].emitEnd()
+  await provider.start({ onResult: () => {} })
+  assert.equal(MockRecognition.instances.length, 2)
+  MockRecognition.instances[1].emitEnd()
 })
 
 test('graceful finish preserves a final event delivered before timeout and is idempotent', async () => {
@@ -131,20 +144,24 @@ test('graceful finish preserves a final event delivered before timeout and is id
   await controller.start()
   const first = controller.finish(100)
   const second = controller.finish(100)
-  setTimeout(() => { provider.emitFinal('one two'); provider.emitEnd() }, 10)
+  provider.emitFinal('one two')
+  provider.emitEnd()
   const snapshot = await first
   assert.equal(first, second)
   assert.equal(snapshot.alignment.committedCursor, 2)
   assert.equal(snapshot.status, 'stopped')
 })
 
-test('graceful finish times out safely when provider never ends', async () => {
+test('graceful finish times out safely when provider never ends', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   globalThis.window = { setInterval, clearInterval }
   const { PresentationSessionController } = await load('src/features/presentation/usePresentationSession.ts')
   const provider = { support: { supported: true, constructorName: 'test', reason: null }, async start(handlers) { this.handlers = handlers; handlers.onStatus?.('listening') }, stop() {}, abort() {} }
   const controller = new PresentationSessionController('one two', 'session-timeout', provider)
   await controller.start()
-  const snapshot = await controller.finish(20)
+  const pending = controller.finish(20)
+  t.mock.timers.tick(20)
+  const snapshot = await pending
   assert.equal(snapshot.status, 'stopped')
 })
 
@@ -170,7 +187,7 @@ test('configures recognition language, propagates to transcript events, and hand
   controller.dispose()
 })
 
-test('abort cancels a pending serialized start and finish settles immediately when paused', async () => {
+test('abort cancels a pending serialized start and finish waits for paused recognition to end', async () => {
   globalThis.window = { setInterval, clearInterval }
   const { PresentationSessionController } = await load('src/features/presentation/usePresentationSession.ts')
   MockRecognition.instances.length = 0
@@ -178,7 +195,9 @@ test('abort cancels a pending serialized start and finish settles immediately wh
   const start1 = provider.start({ onResult: () => {} })
   await start1
   const start2 = provider.start({ onResult: () => {} })
-  provider.abort()
+  const aborting = provider.abort()
+  MockRecognition.instances[0].emitEnd()
+  await aborting
   await start2
   assert.equal(MockRecognition.instances.length, 1)
 
@@ -187,9 +206,10 @@ test('abort cancels a pending serialized start and finish settles immediately wh
   MockRecognition.instances[1].onstart?.()
   controller.pause()
   assert.equal(controller.snapshot.status, 'paused')
-  const startedAt = Date.now()
-  const finished = await controller.finish(1200)
-  assert.ok(Date.now() - startedAt < 200)
+  const finishing = controller.finish()
+  assert.equal(controller.snapshot.status, 'stopping')
+  MockRecognition.instances[1].emitEnd()
+  const finished = await finishing
   assert.equal(finished.status, 'stopped')
   controller.dispose()
 })
@@ -208,5 +228,6 @@ test('classifies no-speech, network, and language-not-supported browser errors t
     rec.onerror?.({ error: rawError })
     assert.equal(errors[errors.length - 1].code, expectedCode)
     assert.equal(errors[errors.length - 1].recoverable, expectedRecoverable)
+    rec.emitEnd()
   }
 })

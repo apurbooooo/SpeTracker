@@ -56,6 +56,7 @@ import { canPresent, sampleDraft, selectedDraft, upsertScript, withDraft, withou
 import { formatTimer } from './lib/demoEngine'
 import type { Script, ScriptDraft, Settings, View, Workspace } from './types'
 import { usePresentationSession } from './features/presentation/usePresentationSession'
+import { BrowserSpeechProvider } from './features/speech/speechProvider'
 import { demoCursorAt, readingPieces, readingProgress } from './features/presentation/studioModel'
 
 const routeMap: Record<View, string> = {
@@ -68,9 +69,10 @@ const routeMap: Record<View, string> = {
   about: '/about',
 }
 
-function viewFromPath(pathname: string): View {
-  const match = (Object.entries(routeMap) as [View, string][]).find(([, path]) => path === pathname)
-  return match?.[0] ?? 'home'
+function viewFromPath(pathname: string): View | 'not-found' {
+  const normalizedPath = pathname.replace(/\/+$/, '') || '/'
+  const match = (Object.entries(routeMap) as [View, string][]).find(([, path]) => path === normalizedPath)
+  return match?.[0] ?? 'not-found'
 }
 
 type MotionProps = { reduceMotion?: boolean; delay?: number; className?: string; children: React.ReactNode }
@@ -138,7 +140,8 @@ function PageLabel({ children, tone = 'dark' }: { children: React.ReactNode; ton
 }
 
 function App() {
-  const [view, setView] = useState<View>(() => viewFromPath(window.location.pathname))
+  const [view, setView] = useState(() => viewFromPath(window.location.pathname))
+  const [speechProvider] = useState(() => new BrowserSpeechProvider())
   const [scripts, setScripts] = useState<Script[]>(() => loadScripts())
   const [settings, setSettings] = useState<Settings>(() => loadSettings())
   const [workspace, setWorkspace] = useState<Workspace>(() => {
@@ -248,6 +251,12 @@ function App() {
           <motion.div key="home" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <LandingPage navigate={navigate} onStart={loadSample} reduceMotion={reduceMotion} />
           </motion.div>
+        ) : view === 'not-found' ? (
+          <motion.main key="not-found" className="page-content about-hero" exit={{ opacity: 0 }}>
+            <h1>404 · Page not found</h1>
+            <p>Check the address or return to the SpeTracker home page.</p>
+            <Button onClick={() => navigate('home')}>Go to home</Button>
+          </motion.main>
         ) : (
           <motion.div key={view} initial={reduceMotion ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.3 }} className="app-layout">
             <AppSidebar view={view} navigate={navigate} />
@@ -255,7 +264,7 @@ function App() {
               <AppTopbar view={view} navigate={navigate} />
               {view === 'dashboard' && <DashboardPage scripts={scripts} onCreate={createNew} onEdit={openScript} onPresent={(script) => openScript(script, 'studio')} onSample={loadSample} reduceMotion={reduceMotion} />}
               {view === 'editor' && <EditorPage title={currentTitle} text={currentText} setTitle={(title) => updateDraft({ title })} setText={(text) => updateDraft({ text })} onSave={saveCurrentScript} onSample={loadSample} onStart={() => navigate('studio')} settings={settings} setSettings={setSettings} reduceMotion={reduceMotion} />}
-              {view === 'studio' && canPresent(selected) && <StudioPage title={currentTitle} text={currentText} settings={settings} setSettings={setSettings} onExit={(summary) => { setLiveSummary(summary); navigate('summary') }} onBack={() => navigate('editor')} reduceMotion={reduceMotion} />}
+              {view === 'studio' && canPresent(selected) && <StudioPage speechProvider={speechProvider} title={currentTitle} text={currentText} settings={settings} setSettings={setSettings} onExit={(summary) => { setLiveSummary(summary); navigate('summary') }} onBack={() => navigate('editor')} reduceMotion={reduceMotion} />}
               {view === 'summary' && <SummaryPage liveSummary={liveSummary} onPractice={() => navigate('studio')} onDashboard={() => navigate('dashboard')} reduceMotion={reduceMotion} />}
               {view === 'settings' && <SettingsPage settings={settings} setSettings={setSettings} reduceMotion={reduceMotion} />}
               {view === 'about' && <AboutPage onStart={() => navigate('editor')} reduceMotion={reduceMotion} />}
@@ -395,8 +404,8 @@ function EditorPage({ title, text, setTitle, setText, onSave, onSample, onStart,
 
 function Stat({ label, value }: { label: string; value: string }) { return <div className="stat"><strong>{value}</strong><span>{label}</span></div> }
 
-function StudioPage({ title, text, settings, setSettings, onExit, onBack, reduceMotion }: { title: string; text: string; settings: Settings; setSettings: (settings: Settings) => void; onExit: (summary: { title: string; committed: number; total: number; elapsedSeconds: number } | null) => void; onBack: () => void; reduceMotion: boolean }) {
-  const session = usePresentationSession(text, { language: settings.speechLanguage })
+function StudioPage({ speechProvider, title, text, settings, setSettings, onExit, onBack, reduceMotion }: { speechProvider: BrowserSpeechProvider; title: string; text: string; settings: Settings; setSettings: (settings: Settings) => void; onExit: (summary: { title: string; committed: number; total: number; elapsedSeconds: number } | null) => void; onBack: () => void; reduceMotion: boolean }) {
+  const session = usePresentationSession(text, { provider: speechProvider, language: settings.speechLanguage })
   const { alignment } = session
   const wordCount = session.document.tokens.length
   const [demo, setDemo] = useState(false)
@@ -406,8 +415,25 @@ function StudioPage({ title, text, settings, setSettings, onExit, onBack, reduce
   const currentWordRef = useRef<HTMLSpanElement | null>(null)
   useEffect(() => { if (!demo || demoPaused) return; const timer = window.setInterval(() => setSecondsDemo((value) => value + 1), 1000); return () => window.clearInterval(timer) }, [demo, demoPaused])
   const toggleFullscreen = async () => { try { if (!document.fullscreenElement) await document.documentElement.requestFullscreen(); else await document.exitFullscreen() } catch { /* embedded previews may not support fullscreen */ } }
-  const statusLabel = demo ? (demoPaused ? 'Demo paused' : 'Demo running') : session.status === 'unsupported' ? 'Unsupported browser' : session.status === 'listening' ? 'Listening' : session.status === 'paused' ? 'Paused' : session.status === 'error' ? 'Recognition error' : session.status === 'starting' ? 'Starting' : 'Ready'
-  const startDemo = () => { session.reset(); setDemo(true); setDemoPaused(false); setSecondsDemo(0) }
+  const sessionLabels = {
+    idle: 'Ready', starting: 'Starting', listening: 'Listening', reconnecting: 'Reconnecting',
+    paused: 'Paused', stopping: 'Stopping', stopped: 'Stopped', error: 'Recognition error', unsupported: 'Unsupported browser',
+  }
+  const statusLabel = demo ? (demoPaused ? 'Demo paused' : 'Demo running') : sessionLabels[session.status]
+  const showProviderDetail = demo || ['paused', 'reconnecting', 'error', 'stopped'].includes(session.status)
+  const providerDetail = session.providerStatus === 'termination-unconfirmed' ? 'Recognition shutdown unconfirmed'
+    : showProviderDetail && session.providerStatus === 'stopping' ? 'Stopping recognition'
+    : session.status === 'reconnecting' && session.providerStatus === 'starting' ? 'Starting recognition' : null
+  const canPauseLive = session.status === 'listening' || session.status === 'reconnecting'
+  const listenCopy = demo ? 'The demo advances at your reading pace.'
+    : session.providerStatus === 'termination-unconfirmed' ? 'The browser has yet to confirm that recognition ended.'
+    : session.status === 'reconnecting' ? 'Speech tracking will retry automatically. Your progress is saved for this session.'
+    : session.providerStatus === 'stopping' ? 'Waiting for the browser to finish stopping recognition.'
+    : session.status === 'unsupported' ? 'Speech recognition is unavailable in this browser.'
+    : session.status === 'listening' ? 'Browser speech recognition is listening.'
+    : session.status === 'paused' ? 'Resume to continue speech tracking.'
+    : 'Start listening to follow your speech.'
+  const startDemo = () => { session.stop(); setDemo(true); setDemoPaused(false); setSecondsDemo(0) }
   const demoCursor = demoCursorAt(secondsDemo, settings.pace, wordCount)
   const displayIndex = demo ? Math.min(wordCount - 1, demoCursor) : alignment.currentTokenIndex ?? 0
   const progress = readingProgress(wordCount, demo ? demoCursor : alignment.committedCursor)
@@ -433,7 +459,7 @@ function StudioPage({ title, text, settings, setSettings, onExit, onBack, reduce
     const bounds = word.getBoundingClientRect()
     if (bounds.top < window.innerHeight * 0.2 || bounds.bottom > window.innerHeight * 0.75) word.scrollIntoView({ block: 'center', behavior: 'auto' })
   }, [displayIndex, settings.autoScroll, demo, session.status])
-  return <div className="studio-page"><div className="studio-topbar"><div className="studio-brand"><Logo light onClick={onBack} /><span className="studio-divider" /><span className="studio-breadcrumb">{session.supported ? `${title} — live speech tracking` : `${title} — browser compatibility`}</span></div><div className="studio-demo-badge"><span className={`live-dot ${session.status === 'listening' ? '' : 'studio-status-muted'}`} />{demo ? 'DEMO · NO MICROPHONE' : session.supported ? 'SPEECH READY' : 'BROWSER LIMITATION'} <span>· microphone is off until Start</span></div><div className="studio-top-actions"><IconButton label="Help"><CircleHelp size={17} /></IconButton><IconButton label="Exit presentation" onClick={endSession} disabled={ending}><X size={18} /></IconButton></div></div><div className="studio-content"><div className="studio-reading-header"><div><span className="studio-eyebrow">Reading position</span><span className="studio-position">{progress}<small>%</small></span></div><div className="studio-sentence-count">{demo ? 'Timed demo' : alignment.diagnostics.message}<span>/</span>{wordCount} words</div><div className="studio-timer"><Clock3 size={15} />{formatTimer(demo ? secondsDemo : session.elapsedSeconds)}</div></div><div className="studio-progress-line"><span style={{ width: `${progress}%` }} /></div><div className="studio-reading-grid"><div className="reading-column"><div className="reading-context">{title} <span>·</span> {demo ? 'timed demo' : session.status === 'unsupported' ? 'unsupported' : 'voice following'}</div><div className="reading-copy" style={{ fontSize: `${settings.fontSize}px` }}>{renderedPieces}</div><div className="reading-note"><span className="note-rule" />{demo ? 'Timed demo. No microphone is used.' : session.error?.message ?? 'Starting speech recognition requires microphone permission. Your browser may process audio using a remote service.'}</div></div><aside className="studio-right-rail"><div className="listen-card"><div className="listen-header"><span className="studio-eyebrow">Listening status</span><span className={`listen-state ${session.status === 'listening' ? 'is-listening' : ''}`}><span />{statusLabel}</span></div><div className="mic-orb"><div className="mic-ring mic-ring-outer" /><div className="mic-ring mic-ring-inner" /><div className="mic-core"><Mic2 size={24} /></div></div><Waveform active={session.status === 'listening' && !reduceMotion} /><div className="listen-copy">{demo ? 'Timed demo is active. No microphone is used.' : session.status === 'unsupported' ? 'Speech recognition is not available in this browser. The rest of the studio remains usable.' : session.status === 'listening' ? 'Browser speech recognition is active. Transcript processing stays provider-neutral.' : 'Press Start listening to explicitly grant microphone permission and follow your speech.'}</div>{settings.showTranscript && !demo && <div className="transcript-preview"><div><span>Live transcript</span><span className="transcript-label">{alignment.lastMatch ? alignment.lastMatch.transcript.map((item) => item.text).join(' ') : 'waiting'}</span></div><p>{alignment.diagnostics.message}</p></div>}</div><div className="scenario-card"><label>Session evidence</label><p>{demo ? demoCursor : alignment.committedCursor} of {wordCount} words {demo ? 'advanced in demo' : 'committed'} · {demo ? 0 : alignment.diagnostics.extraSpeechCount} extra words in last result · {demo ? 0 : alignment.confirmedSkips.length} skipped</p><p>{demo ? 'Recognition: off (demo)' : `Recognition: ${session.status === 'listening' ? 'active' : 'inactive'} · last alignment confidence: ${Math.round(alignment.alignmentConfidence * 100)}%`}</p></div></aside></div></div><div className="studio-controls"><div className="control-group"><button className="control-button control-button-primary" onClick={demo ? () => setDemoPaused((value) => !value) : session.status === 'listening' ? session.pause : session.status === 'paused' ? session.resume : startLive} disabled={ending || (!demo && (!session.supported || session.status === 'starting' || session.status === 'stopping'))}>{session.status === 'listening' ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}{demo ? demoPaused ? 'Resume demo' : 'Pause demo' : session.status === 'listening' ? 'Pause' : session.status === 'paused' ? 'Resume' : 'Start listening'}</button><button className="control-button" onClick={session.resume} disabled={ending || demo || session.status !== 'paused'}><Play size={15} />Resume</button><button className="control-button" onClick={() => { if (demo) { setDemo(false); setSecondsDemo(0); setDemoPaused(false) } else session.stop() }} disabled={ending}><RotateCcw size={15} />Stop</button></div><div className="control-group control-group-center"><button className="control-button" onClick={startDemo} disabled={ending}><Radio size={15} />Demo fallback</button><span className="control-hint">No microphone</span></div><div className="control-group control-group-end"><label className="studio-font-control"><Type size={14} /><input type="range" min="24" max="48" value={settings.fontSize} onChange={(event) => setSettings({ ...settings, fontSize: Number(event.target.value) })} /><span>{settings.fontSize}</span></label><IconButton label="Fullscreen" onClick={toggleFullscreen}><Maximize2 size={17} /></IconButton><button className="exit-button" onClick={endSession} disabled={ending}>{ending ? 'Finishing session…' : 'End session'} <ArrowRight size={15} /></button></div></div></div>
+  return <div className="studio-page"><div className="studio-topbar"><div className="studio-brand"><Logo light onClick={onBack} /><span className="studio-divider" /><span className="studio-breadcrumb">{session.supported ? `${title} — live speech tracking` : `${title} — browser compatibility`}</span></div><div className="studio-demo-badge" role="status"><span className={`live-dot ${session.status === 'listening' ? '' : 'studio-status-muted'}`} />{statusLabel}{providerDetail && <span> · {providerDetail}</span>}</div><div className="studio-top-actions"><IconButton label="Help"><CircleHelp size={17} /></IconButton><IconButton label="Exit presentation" onClick={endSession} disabled={ending}><X size={18} /></IconButton></div></div><div className="studio-content"><div className="studio-reading-header"><div><span className="studio-eyebrow">Reading position</span><span className="studio-position">{progress}<small>%</small></span></div><div className="studio-sentence-count">{demo ? 'Timed demo' : alignment.diagnostics.message}<span>/</span>{wordCount} words</div><div className="studio-timer"><Clock3 size={15} />{formatTimer(demo ? secondsDemo : session.elapsedSeconds)}</div></div><div className="studio-progress-line"><span style={{ width: `${progress}%` }} /></div><div className="studio-reading-grid"><div className="reading-column"><div className="reading-context">{title} <span>·</span> {demo ? 'timed demo' : session.status === 'unsupported' ? 'unsupported' : 'voice following'}</div><div className="reading-copy" style={{ fontSize: `${settings.fontSize}px` }}>{renderedPieces}</div><div className="reading-note"><span className="note-rule" />{demo ? 'Timed demo playback uses prepared text.' : 'Live speech requires microphone permission. Your browser may send audio to a remote recognition service.'}</div></div><aside className="studio-right-rail"><div className="listen-card"><div className="listen-header"><span className="studio-eyebrow">Listening status</span><span className={`listen-state ${session.status === 'listening' ? 'is-listening' : ''}`}><span />{statusLabel}</span></div><div className="mic-orb"><div className="mic-ring mic-ring-outer" /><div className="mic-ring mic-ring-inner" /><div className="mic-core"><Mic2 size={24} /></div></div><Waveform active={session.status === 'listening' && !reduceMotion} /><div className="listen-copy">{listenCopy}{!demo && session.error && <p role="status">{session.error.message}</p>}</div>{settings.showTranscript && !demo && <div className="transcript-preview"><div><span>Live transcript</span><span className="transcript-label">{alignment.lastMatch ? alignment.lastMatch.transcript.map((item) => item.text).join(' ') : 'waiting'}</span></div><p>{alignment.diagnostics.message}</p></div>}</div><div className="scenario-card"><label>Session evidence</label><p>{demo ? demoCursor : alignment.committedCursor} of {wordCount} words {demo ? 'advanced in demo' : 'committed'} · {demo ? 0 : alignment.diagnostics.extraSpeechCount} extra words in last result · {demo ? 0 : alignment.confirmedSkips.length} skipped</p><p>{!demo && `Last alignment confidence: ${Math.round(alignment.alignmentConfidence * 100)}%`}</p>{!demo && alignment.diagnostics.recoveredSequenceGap && <p>Recovered a transcript sequence gap. Missing speech may affect alignment.</p>}</div></aside></div></div><div className="studio-controls"><div className="control-group"><button className="control-button control-button-primary" onClick={demo ? () => setDemoPaused((value) => !value) : canPauseLive ? session.pause : session.status === 'paused' ? session.resume : startLive} disabled={ending || (!demo && (!session.supported || session.status === 'starting' || session.status === 'stopping'))}>{!demo && canPauseLive ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}{demo ? demoPaused ? 'Resume demo' : 'Pause demo' : canPauseLive ? 'Pause' : session.status === 'paused' ? 'Resume' : 'Start listening'}</button><button className="control-button" onClick={session.resume} disabled={ending || demo || session.status !== 'paused'}><Play size={15} />Resume</button><button className="control-button" onClick={() => { if (demo) { setDemo(false); setSecondsDemo(0); setDemoPaused(false) } else session.stop() }} disabled={ending}><RotateCcw size={15} />Stop</button></div><div className="control-group control-group-center"><button className="control-button" onClick={startDemo} disabled={ending}><Radio size={15} />Demo fallback</button></div><div className="control-group control-group-end"><label className="studio-font-control"><Type size={14} /><input type="range" min="24" max="48" value={settings.fontSize} onChange={(event) => setSettings({ ...settings, fontSize: Number(event.target.value) })} /><span>{settings.fontSize}</span></label><IconButton label="Fullscreen" onClick={toggleFullscreen}><Maximize2 size={17} /></IconButton><button className="exit-button" onClick={endSession} disabled={ending}>{ending ? 'Finishing session…' : 'End session'} <ArrowRight size={15} /></button></div></div></div>
 }
 
 function SummaryPage({ liveSummary, onPractice, onDashboard, reduceMotion }: { liveSummary: { title: string; committed: number; total: number; elapsedSeconds: number } | null; onPractice: () => void; onDashboard: () => void; reduceMotion: boolean }) {

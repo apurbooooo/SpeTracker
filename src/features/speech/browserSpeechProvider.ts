@@ -5,9 +5,20 @@ type RecognitionEvent = { readonly resultIndex: number; readonly results: ArrayL
 type RecognitionLike = { continuous: boolean; interimResults: boolean; lang: string; onresult: ((event: RecognitionEvent) => void) | null; onerror: ((event: { readonly error?: string }) => void) | null; onend: (() => void) | null; onstart: (() => void) | null; start: () => void; stop: () => void; abort: () => void }
 type RecognitionConstructor = new () => RecognitionLike
 type SpeechWindow = Window & { readonly SpeechRecognition?: RecognitionConstructor; readonly webkitSpeechRecognition?: RecognitionConstructor }
-type Run = { readonly id: number; readonly recognition: RecognitionLike; readonly handlers: SpeechProviderHandlers; readonly ended: Promise<void>; resolveEnd: () => void; endNotified: boolean; readonly interimIndexes: Set<number> }
+type Run = {
+  readonly id: number
+  readonly recognition: RecognitionLike
+  readonly handlers: SpeechProviderHandlers
+  readonly ended: Promise<void>
+  readonly resolveEnd: () => void
+  readonly interimIndexes: Set<number>
+  phase: 'running' | 'stopping' | 'aborting' | 'unconfirmed'
+  deadline: ReturnType<typeof setTimeout> | null
+  terminationError?: Error
+}
 
-const TERMINATION_TIMEOUT_MS = 350
+const STOP_GRACE_MS = 1000
+const ABORT_GRACE_MS = 350
 
 export function detectSpeechSupport(target: Window = window): SpeechSupport {
   const speechTarget = target as SpeechWindow
@@ -36,7 +47,7 @@ function providerError(event: { readonly error?: string }): SpeechProviderError 
     unsupported: 'Speech recognition is unsupported.',
     'permission-denied': 'Microphone permission was denied. Allow access in browser settings and try again.',
     'microphone-unavailable': 'The microphone is unavailable. Check the selected input device and try again.',
-    'no-speech': 'No speech was detected. Resume or start listening again when ready.',
+    'no-speech': 'No speech was detected by the browser.',
     network: 'The browser speech recognition service encountered a network error.',
     'language-not-supported': 'The selected recognition language is not supported by this browser.',
     aborted: 'Speech recognition was stopped.',
@@ -78,16 +89,17 @@ export class BrowserSpeechProvider implements SpeechProvider {
       const error: SpeechProviderError = { code: 'unsupported', message: this.support.reason ?? 'Speech recognition is unsupported.', recoverable: false }
       handlers.onError?.(error); throw new Error(error.message)
     }
-    if (this.active) await this.terminate(this.active, 'abort')
+    if (this.active) await this.abortRun(this.active)
     if (ticket !== this.startTicket) return
     const speechTarget = this.target as SpeechWindow
     const Constructor = speechTarget.SpeechRecognition ?? speechTarget.webkitSpeechRecognition!
     const recognition = new Constructor()
     let resolveEnd!: () => void
     const ended = new Promise<void>((resolve) => { resolveEnd = resolve })
-    const run: Run = { id: ++this.nextRunId, recognition, handlers, ended, resolveEnd, endNotified: false, interimIndexes: new Set() }
+    const run: Run = { id: ++this.nextRunId, recognition, handlers, ended, resolveEnd, interimIndexes: new Set(), phase: 'running', deadline: null }
     this.active = run
     const active = () => this.isActive(run)
+    const acceptsResults = () => active() && (run.phase === 'running' || run.phase === 'stopping')
     const runId = `run-${run.id}`
     const language = options?.language?.trim() || this.defaultLanguage
     const retract = (index: number) => {
@@ -98,12 +110,12 @@ export class BrowserSpeechProvider implements SpeechProvider {
     recognition.continuous = options?.continuous ?? true
     recognition.interimResults = options?.interimResults ?? true
     recognition.lang = language
-    recognition.onstart = () => { if (active()) handlers.onStatus?.('listening') }
+    recognition.onstart = () => { if (active() && run.phase === 'running') handlers.onStatus?.('listening') }
     recognition.onresult = (event) => {
-      if (!active()) return
+      if (!acceptsResults() || !Number.isSafeInteger(event.resultIndex) || event.resultIndex < 0) return
       const now = Date.now()
       for (const index of [...run.interimIndexes]) if (index >= event.results.length) retract(index)
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+      for (let index = event.resultIndex; acceptsResults() && index < event.results.length; index += 1) {
         const result = event.results[index]; const item = result[0]; const text = item?.transcript?.trim() ?? ''
         if (!text) { retract(index); continue }
         if (result.isFinal) run.interimIndexes.delete(index); else run.interimIndexes.add(index)
@@ -121,15 +133,18 @@ export class BrowserSpeechProvider implements SpeechProvider {
       }
     }
     recognition.onerror = (event) => {
-      if (!active()) return
-      if (event.error === 'aborted') return
-      retractAll(); handlers.onError?.(providerError(event)); handlers.onStatus?.('error'); this.finishRun(run, false)
+      if (!acceptsResults()) return
+      retractAll()
+      handlers.onError?.(providerError(event))
+      if (active() && run.phase !== 'unconfirmed') void this.abortRun(run).catch(() => {})
     }
     recognition.onend = () => {
       if (!active()) return
+      if (acceptsResults()) retractAll()
       this.finishRun(run)
     }
     handlers.onStatus?.('starting')
+    if (!active() || run.phase !== 'running') return
     try { recognition.start() } catch (error) {
       if (active()) {
         try { recognition.abort() } catch { /* service never started */ }
@@ -140,50 +155,61 @@ export class BrowserSpeechProvider implements SpeechProvider {
     }
   }
 
-  stop(): void {
-    const run = this.active
-    if (!run) return
-    run.handlers.onStatus?.('stopping')
-    try { run.recognition.stop() } catch (error) {
-      try { run.recognition.abort() } catch (abortError) {
-        run.handlers.onError?.(cleanupError(`Speech recognition could not stop safely: ${error instanceof Error ? error.message : 'stop failed'}; abort also failed: ${abortError instanceof Error ? abortError.message : 'abort failed'}`))
-        this.finishRun(run, false); return
-      }
-      run.handlers.onError?.(cleanupError(`Speech recognition stop failed; abort cleanup was attempted: ${error instanceof Error ? error.message : 'stop failed'}`))
-      this.scheduleTerminationFallback(run)
-    }
-  }
-
-  abort(): void {
+  stop(graceMs = STOP_GRACE_MS): void {
     this.startTicket += 1
     const run = this.active
-    if (!run) return
-    try { run.recognition.abort() } catch (error) { run.handlers.onError?.(cleanupError(`Speech recognition abort failed: ${error instanceof Error ? error.message : 'abort failed'}`)); this.finishRun(run, false); return }
-    this.scheduleTerminationFallback(run)
-  }
-
-  private async terminate(run: Run, method: 'stop' | 'abort'): Promise<void> {
-    if (!this.isActive(run)) return
-    if (method === 'stop') this.stop(); else {
-      try { run.recognition.abort() } catch (error) { run.handlers.onError?.(cleanupError(`Speech recognition abort failed: ${error instanceof Error ? error.message : 'abort failed'}`)); this.finishRun(run, false); return }
-      this.scheduleTerminationFallback(run)
+    if (!run || run.phase !== 'running') return
+    run.phase = 'stopping'
+    run.handlers.onStatus?.('stopping')
+    try { run.recognition.stop() } catch (error) {
+      void this.abortRun(run, error instanceof Error ? error.message : 'stop failed').catch(() => {})
+      return
     }
-    await Promise.race([run.ended, new Promise<void>((resolve) => setTimeout(resolve, TERMINATION_TIMEOUT_MS))])
-    if (this.isActive(run)) this.finishRun(run, false)
+    if (this.isActive(run) && run.phase === 'stopping') {
+      run.deadline = setTimeout(() => { void this.abortRun(run).catch(() => {}) }, graceMs)
+    }
   }
 
-  private scheduleTerminationFallback(run: Run): void {
-    void Promise.race([run.ended, new Promise<void>((resolve) => setTimeout(resolve, TERMINATION_TIMEOUT_MS))]).then(() => { if (this.isActive(run)) this.finishRun(run, false) })
+  abort(): Promise<void> {
+    this.startTicket += 1
+    return this.active ? this.abortRun(this.active) : Promise.resolve()
+  }
+
+  private async abortRun(run: Run, stopFailure?: string): Promise<void> {
+    if (!this.isActive(run)) return
+    if (run.phase === 'unconfirmed') throw run.terminationError
+    if (run.phase === 'aborting') return run.ended
+    run.phase = 'aborting'
+    if (run.deadline !== null) clearTimeout(run.deadline)
+    run.deadline = null
+    run.handlers.onStatus?.('stopping')
+    try {
+      run.recognition.abort()
+    } catch (error) {
+      if (!this.isActive(run)) return
+      const detail = error instanceof Error ? error.message : 'abort failed'
+      const message = stopFailure ? `Speech recognition could not stop safely: ${stopFailure}; abort also failed: ${detail}` : `Speech recognition abort failed: ${detail}`
+      run.phase = 'unconfirmed'
+      run.terminationError = new Error(message)
+      run.handlers.onStatus?.('termination-unconfirmed')
+      run.handlers.onError?.(cleanupError(message))
+      throw run.terminationError
+    }
+    if (this.isActive(run)) {
+      run.deadline = setTimeout(() => this.finishRun(run), ABORT_GRACE_MS)
+      if (stopFailure) run.handlers.onError?.(cleanupError(`Speech recognition stop failed; abort was requested: ${stopFailure}`))
+    }
+    return run.ended
   }
 
   private finishRun(run: Run, notify = true): void {
-    if (run.endNotified) return
-    run.endNotified = true
-    if (this.active?.id === run.id) this.active = null
+    if (!this.isActive(run)) return
+    if (run.deadline !== null) clearTimeout(run.deadline)
+    this.active = null
     run.recognition.onresult = null; run.recognition.onerror = null; run.recognition.onend = null; run.recognition.onstart = null
-    if (notify) { run.handlers.onEnd?.(); run.handlers.onStatus?.('stopped') }
     run.resolveEnd()
+    if (notify) { run.handlers.onStatus?.('stopped'); run.handlers.onEnd?.() }
   }
 
-  private isActive(run: Run): boolean { return this.active?.id === run.id && !run.endNotified }
+  private isActive(run: Run): boolean { return this.active === run }
 }

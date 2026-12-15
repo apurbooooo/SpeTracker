@@ -49,6 +49,7 @@ export interface TranscriptLifecycleUpdate {
   readonly rejectedBuffered: readonly TranscriptBufferedRejection[]
   readonly bufferedCount: number
   readonly sequenceGap: readonly [number, number] | null
+  readonly recoveredSequenceGap: readonly [number, number] | null
   readonly snapshot: TranscriptLifecycleSnapshot
 }
 
@@ -75,7 +76,7 @@ export interface TranscriptBufferedRejection {
   readonly receiveSequence: number
   readonly segmentId: string
   readonly revision: number
-  readonly reason: 'stale-revision' | 'sealed-segment' | 'revision-conflict'
+  readonly reason: 'duplicate-event' | 'stale-revision' | 'sealed-segment' | 'revision-conflict'
 }
 
 export interface TranscriptSegment {
@@ -148,6 +149,8 @@ export interface AlignmentDiagnostics {
   readonly pendingSkipCount: number
   readonly extraSpeechCount: number
   readonly ambiguous: boolean
+  readonly sequenceGap: readonly [number, number] | null
+  readonly recoveredSequenceGap: readonly [number, number] | null
   readonly message: string
 }
 
@@ -173,4 +176,5 @@ export interface AlignmentOptions {
   readonly commitConfidence?: number
   readonly backwardResyncConfidence?: number
   readonly fillers?: readonly string[]
+  readonly onSequenceRecovery?: (state: AlignmentState) => void
 }

@@ -4,12 +4,29 @@ import type { AlignmentState, ScriptDocument } from '../alignment'
 import { BrowserSpeechProvider, TranscriptAdapter } from '../speech/speechProvider'
 import type { SpeechProvider, SpeechProviderError, SpeechProviderStatus } from '../speech/types'
 
-export type PresentationSessionStatus = 'idle' | 'starting' | 'listening' | 'paused' | 'stopping' | 'stopped' | 'error' | 'unsupported'
+export type PresentationSessionStatus = 'idle' | 'starting' | 'listening' | 'reconnecting' | 'paused' | 'stopping' | 'stopped' | 'error' | 'unsupported'
 export type PresentationSessionSnapshot = { readonly status: PresentationSessionStatus; readonly providerStatus: SpeechProviderStatus; readonly error: SpeechProviderError | null; readonly alignment: AlignmentState; readonly startedAt: number | null; readonly elapsedSeconds: number }
 export type PresentationSessionOptions = { readonly provider?: SpeechProvider; readonly language?: string }
 
 const STOP_GRACE_MS = 1000
 const FINISH_GRACE_MS = 1200
+const INITIAL_RETRY_MS = 500
+const MAX_RETRY_MS = 4000
+const MAX_RETRIES = 5
+
+type RunIntent = 'listen' | 'pause' | 'stop' | 'finish' | 'failure' | 'reset' | 'dispose'
+type SessionRun = {
+  intent: RunIntent
+  readonly done: Promise<void>
+  readonly resolve: () => void
+  deadline: ReturnType<typeof setTimeout> | null
+  aborting: boolean
+  failure: SpeechProviderError | null
+}
+
+function isRetryable(error: SpeechProviderError): boolean {
+  return error.recoverable && (error.code === 'no-speech' || error.code === 'network')
+}
 
 export class PresentationSessionController {
   readonly document: ScriptDocument
@@ -18,26 +35,26 @@ export class PresentationSessionController {
   private snapshotValue: PresentationSessionSnapshot
   private readonly listeners = new Set<() => void>()
   private timer: ReturnType<typeof setInterval> | null = null
-  private stopDeadline: ReturnType<typeof setTimeout> | null = null
-  private finishDeadline: ReturnType<typeof setTimeout> | null = null
+  private retryTimer: ReturnType<typeof setTimeout> | null = null
+  private retryCount = 0
+  private run: SessionRun | null = null
+  private unconfirmedRun: SessionRun | null = null
+  private startRequest = 0
   private finishPromise: Promise<PresentationSessionSnapshot> | null = null
-  private finishResolver: (() => void) | null = null
-  private generation = 0
   private disposed = false
   private activeSince: number | null = null
   private accumulatedMs = 0
-  private preserveOnStart = false
   private language: string
 
   constructor(
     text: string,
-    private readonly sessionId: string,
+    sessionId: string,
     private readonly provider: SpeechProvider = new BrowserSpeechProvider(),
     language = 'en-US',
   ) {
     this.language = language.trim() || 'en-US'
     this.document = prepareScript(`script-${sessionId}`, `revision-${sessionId}`, text)
-    this.engine = new AdaptiveAlignmentEngine(this.document, sessionId)
+    this.engine = new AdaptiveAlignmentEngine(this.document, sessionId, { onSequenceRecovery: () => this.update({}) })
     this.adapter = new TranscriptAdapter(sessionId, provider.id ?? provider.support.providerId ?? 'browser-speech', this.language)
     this.snapshotValue = { status: provider.support.supported ? 'idle' : 'unsupported', providerStatus: 'idle', error: provider.support.supported ? null : { code: 'unsupported', message: provider.support.reason ?? 'Speech recognition is unsupported.', recoverable: false }, alignment: this.engine.currentState, startedAt: null, elapsedSeconds: 0 }
   }
@@ -45,125 +62,261 @@ export class PresentationSessionController {
   get snapshot(): PresentationSessionSnapshot { return this.snapshotValue }
   get supported(): boolean { return this.provider.support.supported }
   setLanguage(language: string): void {
-    const normalized = language.trim() || 'en-US'
-    this.language = normalized
-    this.adapter.setLanguage(normalized)
+    this.language = language.trim() || 'en-US'
+    this.adapter.setLanguage(this.language)
   }
-  subscribe(listener: () => void): () => void { if (this.disposed) { this.disposed = false; this.reset() }; this.listeners.add(listener); return () => this.listeners.delete(listener) }
+
+  subscribe(listener: () => void): () => void {
+    // React StrictMode can replay the subscription and cleanup on the same controller.
+    if (this.disposed) { this.disposed = false; this.reset() }
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
 
   async start(): Promise<void> {
-    if (!this.supported || this.disposed || this.finishPromise || this.snapshotValue.status === 'starting' || this.snapshotValue.status === 'listening') return
-    if (this.snapshotValue.status === 'paused') { await this.resume(); return }
-    this.invalidateRun()
-    if (!this.preserveOnStart) { this.engine.reset(); this.adapter.reset(); this.accumulatedMs = 0; this.update({ elapsedSeconds: 0, startedAt: null }) }
-    this.preserveOnStart = false
-    await this.beginRun()
+    if (!this.supported || this.disposed || this.finishPromise || this.run?.intent === 'listen') return
+    this.cancelRetry()
+    const request = ++this.startRequest
+    const prior = this.run
+    if (prior) {
+      prior.intent = 'stop'
+      this.forceAbort(prior)
+      await prior.done
+    }
+    if (request === this.startRequest && !this.disposed) await this.beginRun()
   }
 
   pause(): void {
-    if (this.snapshotValue.status !== 'listening') return
-    this.stopTimer(); this.update({ status: 'paused' }); this.provider.stop()
+    if (!['starting', 'listening', 'reconnecting'].includes(this.snapshotValue.status) || this.disposed) return
+    this.cancelRetry()
+    const run = this.run
+    this.stopTimer()
+    this.clearTentative()
+    this.update({ status: 'paused' })
+    if (run) this.requestStop(run, 'pause', STOP_GRACE_MS)
   }
 
-  async resume(): Promise<void> { if (this.snapshotValue.status !== 'paused' || this.disposed) return; this.invalidateRun(); await this.beginRun() }
+  async resume(): Promise<void> {
+    if (this.snapshotValue.status === 'paused') await this.start()
+  }
 
   stop(): void {
-    if (!this.supported || this.disposed || this.snapshotValue.status === 'unsupported' || this.snapshotValue.status === 'stopped' || this.snapshotValue.status === 'idle') return
-    this.preserveOnStart = false; this.stopTimer()
-    if (this.snapshotValue.status === 'paused' || this.snapshotValue.status === 'error') { this.invalidateRun(); this.update({ status: 'stopped', providerStatus: 'stopped' }); return }
-    if (this.snapshotValue.status === 'stopping') return
-    this.update({ status: 'stopping', providerStatus: 'stopping' }); this.provider.stop()
-    if (this.snapshot.status !== 'stopping') return
-    this.stopDeadline = setTimeout(() => { if (this.snapshotValue.status !== 'stopping') return; this.invalidateRun(); this.update({ status: 'stopped', providerStatus: 'stopped' }) }, STOP_GRACE_MS)
+    if (!this.supported || this.disposed || this.snapshotValue.status === 'idle') return
+    this.cancelRetry()
+    this.stopTimer()
+    this.clearTentative()
+    if (!this.run) { this.update({ status: 'stopped' }); return }
+    this.update({ status: 'stopping' })
+    this.requestStop(this.run, 'stop', STOP_GRACE_MS)
   }
 
   finish(timeoutMs = FINISH_GRACE_MS): Promise<PresentationSessionSnapshot> {
     if (this.finishPromise) return this.finishPromise
-    if (!this.supported || this.disposed || this.snapshotValue.status === 'unsupported' || this.snapshotValue.status === 'idle' || this.snapshotValue.status === 'stopped') return Promise.resolve(this.snapshotValue)
-    this.preserveOnStart = false; this.stopTimer()
-    if (this.snapshotValue.status === 'paused' || this.snapshotValue.status === 'error') {
-      this.invalidateRun()
-      this.update({ status: 'stopped', providerStatus: 'stopped' })
+    if (!this.supported || this.disposed || this.snapshotValue.status === 'idle') return Promise.resolve(this.snapshotValue)
+    this.cancelRetry()
+    this.stopTimer()
+    const run = this.run
+    if (!run) {
+      this.update({ status: 'stopped' })
       return Promise.resolve(this.snapshotValue)
     }
-    this.update({ status: 'stopping', providerStatus: 'stopping' })
-    this.finishPromise = new Promise<PresentationSessionSnapshot>((resolve) => {
-      let settled = false
-      const settle = () => {
-        if (settled) return; settled = true
-        this.clearDeadlines()
-        this.finishResolver = null
-        this.finishPromise = null
-        this.stopTimer()
-        this.update({ status: 'stopped', providerStatus: 'stopped' })
-        resolve(this.snapshotValue)
-      }
-      this.finishResolver = settle
-      this.finishDeadline = setTimeout(() => { this.provider.abort(); this.invalidateRun(); settle() }, timeoutMs)
-      this.provider.stop()
+    // Only an explicit finish from a live run collects the final result
+    // generated by stop(). Pause and Stop always fence transcript events.
+    const intent = run.intent === 'listen' ? 'finish' : 'stop'
+    this.finishPromise = run.done.then(() => {
+      this.finishPromise = null
+      return this.snapshotValue
     })
+    this.update({ status: 'stopping' })
+    this.requestStop(run, intent, timeoutMs)
     return this.finishPromise
   }
 
   reset(): void {
     if (this.disposed) return
-    this.clearDeadlines()
-    this.finishPromise = null; this.finishResolver = null; this.invalidateRun(); this.engine.reset(); this.adapter.reset(); this.accumulatedMs = 0; this.preserveOnStart = false
-    this.update({ status: this.supported ? 'idle' : 'unsupported', providerStatus: 'idle', elapsedSeconds: 0, startedAt: null, error: null })
+    this.cancelRetry()
+    this.stopTimer()
+    const run = this.run
+    if (run) { run.intent = 'reset'; this.forceAbort(run) }
+    this.engine.reset()
+    this.adapter.reset()
+    this.accumulatedMs = 0
+    const providerStatus = run ? this.snapshotValue.providerStatus
+      : this.snapshotValue.providerStatus === 'termination-unconfirmed' ? 'termination-unconfirmed' : 'idle'
+    this.update({ status: this.supported ? 'idle' : 'unsupported', providerStatus, elapsedSeconds: 0, startedAt: null, error: null })
   }
 
-  dispose(): void { if (this.disposed) return; this.disposed = true; this.clearDeadlines(); this.finishPromise = null; this.finishResolver = null; this.invalidateRun(); this.listeners.clear() }
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.cancelRetry()
+    this.stopTimer()
+    this.engine.cancelPendingSequenceRecovery()
+    this.listeners.clear()
+    if (this.run) { this.run.intent = 'dispose'; this.forceAbort(this.run) }
+  }
 
-  private async beginRun(): Promise<void> {
-    const generation = ++this.generation
-    const current = () => !this.disposed && this.generation === generation
-    this.update({ status: 'starting', providerStatus: 'starting', error: null })
+  private async beginRun(retrying = false): Promise<void> {
+    if (this.run || this.disposed) return
+    let resolve!: () => void
+    const done = new Promise<void>((settle) => { resolve = settle })
+    const run: SessionRun = { intent: 'listen', done, resolve, deadline: null, aborting: false, failure: null }
+    this.run = run
+    this.update({ status: retrying ? 'reconnecting' : 'starting', providerStatus: 'starting', error: null })
     try {
       await this.provider.start({
-        onResult: (raw) => { if (!current()) return; const event = this.adapter.adapt(raw); if (!event) return; this.engine.ingest(event); this.update({}) },
+        onResult: (raw) => {
+          if (this.run !== run || (run.intent !== 'listen' && run.intent !== 'finish')) return
+          const event = this.adapter.adapt(raw)
+          if (!event) return
+          if (event.kind !== 'retract' && run.intent === 'listen') this.retryCount = 0
+          this.engine.ingest(event)
+          this.update({})
+        },
         onStatus: (status) => {
-          if (!current()) return
-          if (status === 'listening' && this.snapshotValue.status === 'starting') { if (this.snapshotValue.startedAt === null) this.update({ startedAt: Date.now() }); this.activeSince = Date.now(); this.startTimer(); this.update({ status: 'listening', providerStatus: status }) }
-          else this.update({ providerStatus: status })
+          if (this.run !== run) return
+          if (status === 'listening' && run.intent === 'listen' && this.activeSince === null) {
+            this.activeSince = Date.now()
+            this.startTimer()
+            this.update({ status: 'listening', providerStatus: status, startedAt: this.snapshotValue.startedAt ?? this.activeSince })
+          } else if (status !== 'listening' && (status !== 'starting' || run.intent === 'listen')) {
+            this.update({ providerStatus: status })
+          }
         },
         onError: (error) => {
-          if (!current()) return
-          this.stopTimer(); this.preserveOnStart = error.recoverable
-          this.update({ status: error.code === 'unsupported' ? 'unsupported' : 'error', providerStatus: 'error', error })
-          if (this.finishPromise) this.finishResolver?.()
-          else this.invalidateRun()
+          if (this.run !== run) return
+          if (this.snapshotValue.providerStatus === 'termination-unconfirmed') {
+            this.update({ error: run.failure ?? error })
+            this.completeRun(run, false)
+            return
+          }
+          if (run.intent !== 'listen') return
+          run.intent = 'failure'
+          run.failure = error
+          this.stopTimer()
+          this.clearTentative()
+          this.update({ status: isRetryable(error) ? 'reconnecting' : error.code === 'unsupported' ? 'unsupported' : 'error', error })
+          this.forceAbort(run)
         },
-        onEnd: () => {
-          if (!current()) return
-          this.stopTimer(); const previous = this.snapshotValue.status; this.preserveOnStart = previous !== 'stopping' && previous !== 'paused'
-          if (this.stopDeadline) clearTimeout(this.stopDeadline); this.stopDeadline = null
-          this.update({ status: previous === 'paused' ? 'paused' : 'stopped', providerStatus: 'stopped' }); this.finishResolver?.()
-        },
+        onEnd: () => this.completeRun(run),
       }, { language: this.language })
     } catch (error) {
-      if (!current()) return
-      this.stopTimer(); this.preserveOnStart = true; this.invalidateRun(); this.update({ status: 'error', providerStatus: 'error', error: { code: 'unknown', message: error instanceof Error ? error.message : 'Could not start speech recognition.', recoverable: true } })
+      if (this.run !== run || run.intent !== 'listen') return
+      run.intent = 'failure'
+      run.failure = { code: 'unknown', message: error instanceof Error ? error.message : 'Could not start speech recognition.', recoverable: false }
+      this.forceAbort(run)
     }
   }
 
-  private clearDeadlines(): void {
-    if (this.stopDeadline) clearTimeout(this.stopDeadline); this.stopDeadline = null
-    if (this.finishDeadline) clearTimeout(this.finishDeadline); this.finishDeadline = null
+  private requestStop(run: SessionRun, intent: 'pause' | 'stop' | 'finish', timeoutMs: number): void {
+    const wasListening = run.intent === 'listen'
+    run.intent = intent
+    if (run.aborting) return
+    if (run.deadline !== null) clearTimeout(run.deadline)
+    run.deadline = setTimeout(() => this.forceAbort(run), timeoutMs)
+    this.update({ providerStatus: 'stopping' })
+    if (!wasListening) return
+    try { this.provider.stop(timeoutMs) } catch { this.forceAbort(run) }
   }
+
+  private forceAbort(run: SessionRun): void {
+    if (this.run !== run || run.aborting) return
+    run.aborting = true
+    if (run.deadline !== null) clearTimeout(run.deadline)
+    run.deadline = null
+    this.update({ providerStatus: 'stopping' })
+    try {
+      const abort = this.provider.abort()
+      if (abort) void abort.then(() => this.completeRun(run), (error: unknown) => this.abortFailed(run, error))
+      else this.completeRun(run)
+    } catch (error) {
+      this.abortFailed(run, error)
+    }
+  }
+
+  private abortFailed(run: SessionRun, error: unknown): void {
+    if (this.run !== run) return
+    this.update({ error: run.failure ?? { code: 'service-error', message: error instanceof Error ? error.message : 'Speech recognition could not be stopped.', recoverable: false } })
+    this.completeRun(run, false)
+  }
+
+  private completeRun(run: SessionRun, terminated = true): void {
+    if (terminated && this.unconfirmedRun === run) {
+      this.unconfirmedRun = null
+      if (!this.run) this.update({ providerStatus: 'stopped' })
+    }
+    if (this.run !== run) return
+    this.run = null
+    if (!terminated) this.unconfirmedRun ??= run
+    if (run.deadline !== null) clearTimeout(run.deadline)
+    run.resolve()
+    this.stopTimer()
+    if (run.intent === 'listen' || run.intent === 'finish') this.clearTentative()
+    this.update({ providerStatus: terminated ? 'stopped' : 'termination-unconfirmed' })
+    if (run.intent === 'listen' || run.intent === 'failure') {
+      if (terminated && (!run.failure || isRetryable(run.failure))) this.scheduleRetry(run.failure)
+      else this.update({
+        status: run.failure?.code === 'unsupported' ? 'unsupported' : 'error',
+        error: run.failure ?? this.snapshotValue.error,
+      })
+    } else if (run.intent === 'stop' || run.intent === 'finish') this.update({ status: 'stopped' })
+  }
+
+  private scheduleRetry(error: SpeechProviderError | null): void {
+    if (this.retryCount >= MAX_RETRIES) {
+      this.update({ status: 'error', error: { code: error?.code ?? 'service-error', message: 'Speech recognition could not reconnect after five attempts. Start listening to try again.', recoverable: true } })
+      return
+    }
+    const delay = Math.min(INITIAL_RETRY_MS * 2 ** this.retryCount, MAX_RETRY_MS)
+    this.retryCount += 1
+    this.update({ status: 'reconnecting', error })
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null
+      if (!this.disposed && this.snapshotValue.status === 'reconnecting') void this.beginRun(true)
+    }, delay)
+  }
+
+  private cancelRetry(): void {
+    this.startRequest += 1
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer)
+    this.retryTimer = null
+    this.retryCount = 0
+  }
+
+  private clearTentative(): void {
+    for (const event of this.adapter.retractInterims()) this.engine.ingest(event)
+    this.engine.discardTentative()
+    this.engine.cancelPendingSequenceRecovery()
+  }
+
   private startTimer(): void {
-    if (this.timer) clearInterval(this.timer)
+    if (this.timer !== null) clearInterval(this.timer)
     this.timer = setInterval(() => {
       const elapsedSeconds = Math.floor((this.accumulatedMs + (this.activeSince === null ? 0 : Date.now() - this.activeSince)) / 1000)
       if (elapsedSeconds !== this.snapshotValue.elapsedSeconds) this.update({ elapsedSeconds })
     }, 1000)
   }
-  private stopTimer(): void { if (this.activeSince !== null) { this.accumulatedMs += Date.now() - this.activeSince; this.activeSince = null }; if (this.timer) clearInterval(this.timer); this.timer = null; const elapsedSeconds = Math.floor(this.accumulatedMs / 1000); if (elapsedSeconds !== this.snapshotValue.elapsedSeconds) this.update({ elapsedSeconds }) }
-  private invalidateRun(): void { this.generation += 1; this.clearDeadlines(); this.stopTimer(); this.provider.abort() }
-  private update(changes: Partial<PresentationSessionSnapshot>): void { this.snapshotValue = { ...this.snapshotValue, ...changes, alignment: this.engine.currentState }; if (!this.disposed) for (const listener of this.listeners) listener() }
+
+  private stopTimer(): void {
+    if (this.activeSince !== null) {
+      this.accumulatedMs += Date.now() - this.activeSince
+      this.activeSince = null
+    }
+    if (this.timer !== null) clearInterval(this.timer)
+    this.timer = null
+    const elapsedSeconds = Math.floor(this.accumulatedMs / 1000)
+    if (elapsedSeconds !== this.snapshotValue.elapsedSeconds) this.update({ elapsedSeconds })
+  }
+
+  private update(changes: Partial<PresentationSessionSnapshot>): void {
+    this.snapshotValue = { ...this.snapshotValue, ...changes, alignment: this.engine.currentState }
+    if (!this.disposed) for (const listener of this.listeners) listener()
+  }
 }
 
 export function usePresentationSession(text: string, optionsOrProvider?: SpeechProvider | PresentationSessionOptions) {
-  const provider = optionsOrProvider && 'start' in optionsOrProvider ? optionsOrProvider : optionsOrProvider?.provider
+  const suppliedProvider = optionsOrProvider && 'start' in optionsOrProvider ? optionsOrProvider : optionsOrProvider?.provider
+  const provider = useMemo(() => suppliedProvider ?? new BrowserSpeechProvider(), [suppliedProvider])
   const language = optionsOrProvider && !('start' in optionsOrProvider) ? optionsOrProvider.language : undefined
   const sessionId = useMemo(() => crypto.randomUUID(), [text])
   const controller = useMemo(() => new PresentationSessionController(text, sessionId, provider, language), [text, sessionId, provider])

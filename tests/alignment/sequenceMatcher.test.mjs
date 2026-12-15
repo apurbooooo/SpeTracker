@@ -81,3 +81,14 @@ test('deduplicates identical alignment evidence from shifted window starts witho
     ambiguous.candidates[1].evidence.map((item) => item.scriptTokenIndex).join(','),
   )
 })
+
+test('long matching preserves absolute script indices and original transcript offsets across chunks', () => {
+  const words = Array.from({ length: 240 }, (_, index) => `word${index}`)
+  const spoken = words.slice(73, 218).join('  ')
+  const result = matchTranscript(prepare(words.join(' ')), spoken, { cursor: 73 })
+  assert.equal(result.suggestedCursor, 218)
+  assert.equal(result.ambiguous, false)
+  assert.deepEqual(result.evidence.map((item) => item.transcriptWordIndex), words.slice(73, 218).map((_, index) => index))
+  assert.deepEqual(result.operations.map((item) => item.scriptTokenIndex), words.slice(73, 218).map((_, index) => 73 + index))
+  for (const word of result.transcript) assert.equal(spoken.slice(word.startOffset, word.endOffset), word.text)
+})

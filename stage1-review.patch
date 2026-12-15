@@ -1,0 +1,2275 @@
+diff --git a/docs/alignment-phase-2.md b/docs/alignment-phase-2.md
+index f27d469..dada44d 100644
+--- a/docs/alignment-phase-2.md
++++ b/docs/alignment-phase-2.md
+@@ -4,9 +4,11 @@ The alignment feature is pure TypeScript. It has no React, browser, microphone,
+ 
+ ## Transcript lifecycle
+ 
+-`TranscriptEvent` carries the provider-neutral session and segment identity, monotonically increasing segment `revision`, raw `text`, `interim`/`final` kind, optional provider metadata, optional recognition confidence, and an optional zero-based `receiveSequence`.
++`TranscriptEvent` carries the provider-neutral session and segment identity, monotonically increasing segment `revision`, raw `text`, `interim`/`final`/`retract` kind, optional provider metadata, optional recognition confidence, and an optional zero-based `receiveSequence`.
+ 
+-`validateTranscriptEvent` rejects malformed identities, revisions, kinds, timestamps, sequence numbers, and confidence values. `TranscriptLifecycle` preserves raw text and metadata, replaces newer interim revisions for a segment, seals a segment on a final event, and rejects stale, duplicate, cross-session, post-final, receive-sequence-regressing, and same-sequence collision events. Sequenced events are buffered until the next expected sequence; `sequenceGap` reports missing ranges, and `recoverSequenceGap()` explicitly advances to the earliest buffered event. Every buffered event is revalidated against the latest applied segment state while draining. Rejected buffered events are returned as `rejectedBuffered` diagnostics rather than silently discarded. `reset()` clears all lifecycle state while retaining the session identity. Unsequenced events are accepted in arrival order and do not participate in gap tracking.
++`validateTranscriptEvent` rejects malformed identities, revisions, kinds, timestamps, and unsafe sequence numbers. Non-finite numeric confidence is treated as missing metadata. The lifecycle replaces interim revisions, seals finals, and deduplicates results. A repeated event in a new sequence slot consumes that slot without re-emitting the transcript. Each buffered event is checked against the latest segment state as the buffer drains, with rejections returned as `rejectedBuffered`.
++
++Sequenced events wait for the next expected sequence. The lifecycle recovers at 32 pending events, and the engine recovers after 500 ms even if no more events arrive. Recovery advances to the earliest buffered sequence, reports the missing range, and processes all available contiguous events in order. At the timeout, each remaining gap is handled in ascending order. An arrival after its slot was recovered is rejected as a sequence regression. Unsequenced events still apply in arrival order. The engine drops obsolete tentative evidence at each discontinuity and leaves skipped positions unconfirmed until the first subsequent forward commit reestablishes continuity. The latest recovered range remains in diagnostics until Reset.
+ 
+ Lifecycle outputs and snapshots are immutable. Validated events are frozen once and snapshots use immutable containers without repeatedly sorting or recursively freezing the complete segment history. Full snapshots still materialize the retained segment list, so memory is not bounded by an eviction policy; the implementation does not silently discard events. The lifecycle does not interpret provider-specific payloads and never calls an ASR service.
+ 
+@@ -14,6 +16,10 @@ Lifecycle outputs and snapshots are immutable. Validated events are frozen once
+ 
+ `tokenizeTranscript` preserves each transcript word's raw text and UTF-16 offsets. `matchTranscript` evaluates only a bounded script window around the supplied cursor. Its weighted dynamic program distinguishes exact matches, substitutions, transcript insertions (extra speech), and script deletions (skips). Fillers have a lower insertion cost, while exact evidence is preferred during deterministic ranking. Trailing unspoken script tokens do not lower the confidence of an otherwise complete local match.
+ 
++A transcript beyond the forward window is tokenized once and divided into balanced chunks. The default maximum chunk size is 48 words, or three quarters of a smaller configured forward window. The chunks are disjoint. The first searches from the event's usual anchor and each subsequent search begins at or ahead of the preceding chunk's proposed cursor. This prevents overlap in aligned script positions and leaves room for local omissions. The matcher translates chunk-local transcript indices back to segment indices, preserves original UTF-16 offsets, and keeps absolute script-token indices throughout. Candidate details for a long segment describe the last evaluated chunk.
++
++Each chunk uses the same ambiguity check as a short result. The aggregate uses the lowest chunk confidence. An ambiguous chunk or a chunk without any exact support invalidates the chain, and the engine applies the confidence gate to the complete segment before committing any cursor or skip changes.
++
+ The result exposes a suggested cursor, script range, immutable operations, immutable evidence mapping, counts, ranked candidates, and an explicit `ambiguous` flag when equally plausible repeated matches are close in score. The default filler set contains hesitation markers only (`um`, `uh`, `erm`, and `hmm`); ordinary lexical words such as `you` and `know` are not fillers unless a caller explicitly configures them. No transcript word is fabricated and no unbounded global search is performed.
+ 
+ `confidence` is alignment confidence only: exact evidence contributes positively, substitutions are materially worse, and insertions/deletions reduce confidence. It must be kept separate from the event's recognition confidence.
+@@ -25,7 +31,7 @@ The result exposes a suggested cursor, script range, immutable operations, immut
+ - `tentativeCursor` may move on an interim result after the tentative confidence gate.
+ - `committedCursor` advances only on a final result with evidence and combined confidence (`alignment confidence × recognition confidence`) above the commit gate.
+ - Interim backward movement is ignored; final backward movement requires the stronger resynchronization gate.
+-- Forward gaps are exposed as `pendingSkips` for interim results and become `confirmedSkips` only when a qualifying final commits them.
++- A gap of up to three tokens can advance on a qualifying exact match. Gaps of 4–12 need two consecutive exact matches. A gap of 13–48 needs three, and a larger gap needs four. For gaps above 12, a qualifying final only proposes a jump. A separate final must match at least two consecutive tokens starting at the proposed cursor, pass confidence and ambiguity gates, and have no qualifying competing local match before the cursor and skipped tokens commit.
+ - Extra transcript words are counted separately in diagnostics and never become script tokens.
+ - Recognition and alignment confidence remain separate state fields.
+ 
+@@ -33,6 +39,6 @@ A low-confidence or ambiguous result does not permanently commit uncertain progr
+ 
+ ## Boundaries and limitations
+ 
+-The matcher is intentionally local and deterministic rather than a semantic or phonetic recognizer. It does not infer synonyms, pronunciation variants, speaker identity, timing, or sentence meaning. A provider integration must supply stable session/segment identities and zero-based receive sequences if ordered recovery is required. Phase 3 features—including microphone capture, ASR integration, UI wiring, and demo-engine replacement—are intentionally not included.
++The matcher uses deterministic local token comparisons and cannot resolve every repeated phrase or omission beyond its search window. A provider integration must supply stable session/segment identities and zero-based receive sequences if ordered recovery is required. Phase 3 features—including microphone capture, ASR integration, UI wiring, and demo-engine replacement—are intentionally not included.
+ 
+ Run `npm test` for the Phase 1 and Phase 2 regression suites, `npm run build` for the production build, and `npm run benchmark` for the measured matcher/lifecycle benchmark conditions and results.
+diff --git a/docs/phase-3.md b/docs/phase-3.md
+index 0eb70fc..aa2e56d 100644
+--- a/docs/phase-3.md
++++ b/docs/phase-3.md
+@@ -4,7 +4,7 @@ Phase 3 connects the Phase 2 adaptive alignment engine to an explicit, browser-p
+ 
+ ## Architecture and data flow
+ 
+-`BrowserSpeechProvider` feature-detects `SpeechRecognition` / `webkitSpeechRecognition`, requests microphone access only from an explicit Start listening action, and converts browser callbacks to provider events. Each recognizer instance has a run ID. `TranscriptAdapter` combines that ID with the browser result index, retaining monotonically increasing revisions and a receive sequence within one presentation session. `PresentationSessionController` owns one prepared script, one Phase 2 `AdaptiveAlignmentEngine`, one adapter, and one provider. `usePresentationSession` exposes its immutable snapshot and ScriptDocument to the Studio UI.
++`BrowserSpeechProvider` feature-detects `SpeechRecognition` / `webkitSpeechRecognition`, starts recognition on explicit user activation and manages native start and shutdown, and converts browser callbacks to provider events. Each recognizer instance has a run ID. `TranscriptAdapter` combines that ID with the browser result index, retaining monotonically increasing revisions and a receive sequence within one presentation session. `PresentationSessionController` owns one prepared script, one Phase 2 `AdaptiveAlignmentEngine`, one adapter, and one provider. `usePresentationSession` exposes its immutable snapshot and ScriptDocument to the Studio UI.
+ 
+ ```text
+ Browser microphone / SpeechRecognition
+@@ -19,7 +19,7 @@ Browser microphone / SpeechRecognition
+ 
+ ## Provider contract
+ 
+-A provider implements `SpeechProvider`: `support`, `start(handlers)`, `stop()`, and `abort()`. It emits interim/final text with a provider result index and optional recognition confidence. Providers do not match script text. A future cloud, native, or on-device provider can implement this contract without changing Phase 2 or the Studio.
++A provider implements `SpeechProvider`: `support`, `start(handlers)`, `stop()`, and `abort()`. The optional `stop(graceMs)` argument specifies the graceful stop window. An asynchronous `abort()` returns a promise that settles when its bounded shutdown completes, or rejects when shutdown cannot be confirmed. It emits interim/final text with a provider result index and optional recognition confidence. Providers do not match script text. A future cloud, native, or on-device provider can implement this contract without changing Phase 2 or the Studio.
+ 
+ ## Transcript adapter behavior
+ 
+@@ -27,7 +27,11 @@ The adapter trims ordinary hypotheses, assigns `browser-RUN-result-N` segment ID
+ 
+ ## Session lifecycle
+ 
+-A presentation starts only after an explicit click. A fresh Start resets the engine and clock; Start after an unexpected end or recoverable error preserves committed progress. Interim events update tentative progress; final events commit under the existing Phase 2 confidence and ambiguity rules. Pause stops recognition while preserving committed progress. Resume starts a new recognizer run without resetting the engine. Stop gives the recognizer up to one second to deliver a final result, then aborts if needed. The Studio End session action uses an idempotent graceful finish with a 1.2-second bounded window and creates the summary only after that promise resolves. Reset and component disposal abort immediately. All callbacks are fenced by the active recognizer and controller generation. The clock counts active listening time only.
++Start, Resume, and automatic reconnect retain committed alignment and accumulated active time. Reset or a new presentation session clears progress. The transcript adapter keeps sequence numbers across restarts and scopes result indices to each recognizer run. Pause and Stop fence transcript callbacks immediately and ask the browser to stop. If the browser gives no `onend` within one second, SpeTracker calls `abort` and allows up to another 350 ms for that callback. Browser starts are serialized through shutdown. A failed abort leaves shutdown unconfirmed and blocks a replacement until the old run ends. Reset and disposal cancel pending starts and retries and request abort immediately.
++
++Unexpected termination and recoverable `no-speech` or `network` errors reconnect up to five times. The delays are 500 ms, 1 s, 2 s, 4 s, and 4 s after the previous run releases. New recognition activity resets the retry count. Permission and language errors require manual Start. The session snapshot distinguishes reconnecting, stopping, and unconfirmed shutdown from listening, and counts elapsed time only while listening.
++
++End session keeps its explicit graceful finish. It accepts a final result from a live run during its 1.2-second stop window, then requests bounded abort if needed and returns the summary snapshot. A session already paused or stopped stays fenced while finishing.
+ 
+ ## Permission, privacy, and errors
+ 
+@@ -55,12 +59,10 @@ The Phase 3 tests cover adapter revisions, run-scoped IDs, duplicate prevention,
+ 
+ ## Known limitations and future provider integration points
+ 
+-The browser provider exposes the browser's recognition behavior, which can stop unexpectedly and may not be available in Firefox. Language is currently `en-US`; the provider contract can later accept a session language. Capability detection checks API exposure, not permission or service health. Recognition depends on browser implementation and may use remote processing. Demo fallback remains available for unsupported browsers and uses no microphone. Live summaries show only observed cursor position and active duration; sample demo statistics remain separately labeled.
++Recognition may end unexpectedly, and Firefox may lack the recognition API. The session passes the selected language to the browser. Capability detection checks API exposure, not permission or service health. Recognition depends on browser implementation and may use remote processing. Demo fallback remains available for unsupported browsers and uses no microphone. Live summaries show only observed cursor position and active duration; sample demo statistics remain separately labeled.
+ 
+ The comparison tokenizer is shared with script tokenization, including internal apostrophes, hyphens, decimal points, Unicode letters, Bengali text, and punctuation boundaries. Transcript display text retains the established word-only form and source offsets, while comparison normalization follows the script scanner.
+ 
+ Replaceable interim hypotheses retain an anchor from their first observation. A final revision is matched from that anchor, removes the obsolete interim hypothesis, and recomputes tentative progress from remaining active hypotheses. This prevents stale forward tentative cursors and avoids inheriting a distant correction's old cursor.
+ 
+-End session uses an idempotent graceful finish: it waits for provider termination/final callbacks or a 1.2-second timeout, then returns the final snapshot. Provider replacement waits for the old recognizer's `onend` or a 350 ms bounded fallback, fences callbacks by run identity, and handles stop/abort exceptions without claiming successful cleanup.
+-
+ The existing benchmark on Node v22.23.4/Linux arm64 measured 100 matcher iterations over a 5,000-token script at 13.291 ms average, and 50,000 sequential lifecycle events at 0.206 ms average. Snapshot iterations over 50,000 retained segments averaged 0.408 ms in that run. The current full-history lifecycle and snapshot design intentionally retains event history, so no bounded-memory claim is made and no arbitrary eviction was introduced. Long-session retention remains a documented future optimization area. Rendering performance was not measured in a real browser.
+diff --git a/package.json b/package.json
+index 7b0e4d0..179e526 100644
+--- a/package.json
++++ b/package.json
+@@ -6,7 +6,7 @@
+   "scripts": {
+     "dev": "vite",
+     "build": "tsc -b && vite build",
+-    "test": "node tests/phase1.test.mjs && node tests/alignment/tokenizer.test.mjs && node tests/alignment/transcriptLifecycle.test.mjs && node tests/alignment/sequenceMatcher.test.mjs && node tests/alignment/alignmentEngine.test.mjs && node tests/phase3.test.mjs && node tests/phase3.lifecycle.test.mjs && node tests/phase3-reliability.test.mjs",
++    "test": "node tests/phase1.test.mjs && node tests/routing.test.mjs && node tests/alignment/tokenizer.test.mjs && node tests/alignment/transcriptLifecycle.test.mjs && node tests/alignment/sequenceMatcher.test.mjs && node tests/alignment/alignmentEngine.test.mjs && node tests/phase3.test.mjs && node tests/phase3.lifecycle.test.mjs && node tests/phase3-reliability.test.mjs",
+     "benchmark": "node tests/alignment/benchmark.mjs",
+     "benchmark:pipeline": "node tests/pipeline-benchmark.mjs",
+     "preview": "vite preview"
+diff --git a/src/App.tsx b/src/App.tsx
+index 0ad4d32..6eaf44a 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -56,6 +56,7 @@ import { canPresent, sampleDraft, selectedDraft, upsertScript, withDraft, withou
+ import { formatTimer } from './lib/demoEngine'
+ import type { Script, ScriptDraft, Settings, View, Workspace } from './types'
+ import { usePresentationSession } from './features/presentation/usePresentationSession'
++import { BrowserSpeechProvider } from './features/speech/speechProvider'
+ import { demoCursorAt, readingPieces, readingProgress } from './features/presentation/studioModel'
+ 
+ const routeMap: Record<View, string> = {
+@@ -68,9 +69,10 @@ const routeMap: Record<View, string> = {
+   about: '/about',
+ }
+ 
+-function viewFromPath(pathname: string): View {
+-  const match = (Object.entries(routeMap) as [View, string][]).find(([, path]) => path === pathname)
+-  return match?.[0] ?? 'home'
++function viewFromPath(pathname: string): View | 'not-found' {
++  const normalizedPath = pathname.replace(/\/+$/, '') || '/'
++  const match = (Object.entries(routeMap) as [View, string][]).find(([, path]) => path === normalizedPath)
++  return match?.[0] ?? 'not-found'
+ }
+ 
+ type MotionProps = { reduceMotion?: boolean; delay?: number; className?: string; children: React.ReactNode }
+@@ -138,7 +140,8 @@ function PageLabel({ children, tone = 'dark' }: { children: React.ReactNode; ton
+ }
+ 
+ function App() {
+-  const [view, setView] = useState<View>(() => viewFromPath(window.location.pathname))
++  const [view, setView] = useState(() => viewFromPath(window.location.pathname))
++  const [speechProvider] = useState(() => new BrowserSpeechProvider())
+   const [scripts, setScripts] = useState<Script[]>(() => loadScripts())
+   const [settings, setSettings] = useState<Settings>(() => loadSettings())
+   const [workspace, setWorkspace] = useState<Workspace>(() => {
+@@ -248,6 +251,12 @@ function App() {
+           <motion.div key="home" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+             <LandingPage navigate={navigate} onStart={loadSample} reduceMotion={reduceMotion} />
+           </motion.div>
++        ) : view === 'not-found' ? (
++          <motion.main key="not-found" className="page-content about-hero" exit={{ opacity: 0 }}>
++            <h1>404 · Page not found</h1>
++            <p>Check the address or return to the SpeTracker home page.</p>
++            <Button onClick={() => navigate('home')}>Go to home</Button>
++          </motion.main>
+         ) : (
+           <motion.div key={view} initial={reduceMotion ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.3 }} className="app-layout">
+             <AppSidebar view={view} navigate={navigate} />
+@@ -255,7 +264,7 @@ function App() {
+               <AppTopbar view={view} navigate={navigate} />
+               {view === 'dashboard' && <DashboardPage scripts={scripts} onCreate={createNew} onEdit={openScript} onPresent={(script) => openScript(script, 'studio')} onSample={loadSample} reduceMotion={reduceMotion} />}
+               {view === 'editor' && <EditorPage title={currentTitle} text={currentText} setTitle={(title) => updateDraft({ title })} setText={(text) => updateDraft({ text })} onSave={saveCurrentScript} onSample={loadSample} onStart={() => navigate('studio')} settings={settings} setSettings={setSettings} reduceMotion={reduceMotion} />}
+-              {view === 'studio' && canPresent(selected) && <StudioPage title={currentTitle} text={currentText} settings={settings} setSettings={setSettings} onExit={(summary) => { setLiveSummary(summary); navigate('summary') }} onBack={() => navigate('editor')} reduceMotion={reduceMotion} />}
++              {view === 'studio' && canPresent(selected) && <StudioPage speechProvider={speechProvider} title={currentTitle} text={currentText} settings={settings} setSettings={setSettings} onExit={(summary) => { setLiveSummary(summary); navigate('summary') }} onBack={() => navigate('editor')} reduceMotion={reduceMotion} />}
+               {view === 'summary' && <SummaryPage liveSummary={liveSummary} onPractice={() => navigate('studio')} onDashboard={() => navigate('dashboard')} reduceMotion={reduceMotion} />}
+               {view === 'settings' && <SettingsPage settings={settings} setSettings={setSettings} reduceMotion={reduceMotion} />}
+               {view === 'about' && <AboutPage onStart={() => navigate('editor')} reduceMotion={reduceMotion} />}
+@@ -395,8 +404,8 @@ function EditorPage({ title, text, setTitle, setText, onSave, onSample, onStart,
+ 
+ function Stat({ label, value }: { label: string; value: string }) { return <div className="stat"><strong>{value}</strong><span>{label}</span></div> }
+ 
+-function StudioPage({ title, text, settings, setSettings, onExit, onBack, reduceMotion }: { title: string; text: string; settings: Settings; setSettings: (settings: Settings) => void; onExit: (summary: { title: string; committed: number; total: number; elapsedSeconds: number } | null) => void; onBack: () => void; reduceMotion: boolean }) {
+-  const session = usePresentationSession(text, { language: settings.speechLanguage })
++function StudioPage({ speechProvider, title, text, settings, setSettings, onExit, onBack, reduceMotion }: { speechProvider: BrowserSpeechProvider; title: string; text: string; settings: Settings; setSettings: (settings: Settings) => void; onExit: (summary: { title: string; committed: number; total: number; elapsedSeconds: number } | null) => void; onBack: () => void; reduceMotion: boolean }) {
++  const session = usePresentationSession(text, { provider: speechProvider, language: settings.speechLanguage })
+   const { alignment } = session
+   const wordCount = session.document.tokens.length
+   const [demo, setDemo] = useState(false)
+@@ -406,8 +415,25 @@ function StudioPage({ title, text, settings, setSettings, onExit, onBack, reduce
+   const currentWordRef = useRef<HTMLSpanElement | null>(null)
+   useEffect(() => { if (!demo || demoPaused) return; const timer = window.setInterval(() => setSecondsDemo((value) => value + 1), 1000); return () => window.clearInterval(timer) }, [demo, demoPaused])
+   const toggleFullscreen = async () => { try { if (!document.fullscreenElement) await document.documentElement.requestFullscreen(); else await document.exitFullscreen() } catch { /* embedded previews may not support fullscreen */ } }
+-  const statusLabel = demo ? (demoPaused ? 'Demo paused' : 'Demo running') : session.status === 'unsupported' ? 'Unsupported browser' : session.status === 'listening' ? 'Listening' : session.status === 'paused' ? 'Paused' : session.status === 'error' ? 'Recognition error' : session.status === 'starting' ? 'Starting' : 'Ready'
+-  const startDemo = () => { session.reset(); setDemo(true); setDemoPaused(false); setSecondsDemo(0) }
++  const sessionLabels = {
++    idle: 'Ready', starting: 'Starting', listening: 'Listening', reconnecting: 'Reconnecting',
++    paused: 'Paused', stopping: 'Stopping', stopped: 'Stopped', error: 'Recognition error', unsupported: 'Unsupported browser',
++  }
++  const statusLabel = demo ? (demoPaused ? 'Demo paused' : 'Demo running') : sessionLabels[session.status]
++  const showProviderDetail = demo || ['paused', 'reconnecting', 'error', 'stopped'].includes(session.status)
++  const providerDetail = session.providerStatus === 'termination-unconfirmed' ? 'Recognition shutdown unconfirmed'
++    : showProviderDetail && session.providerStatus === 'stopping' ? 'Stopping recognition'
++    : session.status === 'reconnecting' && session.providerStatus === 'starting' ? 'Starting recognition' : null
++  const canPauseLive = session.status === 'listening' || session.status === 'reconnecting'
++  const listenCopy = demo ? 'The demo advances at your reading pace.'
++    : session.providerStatus === 'termination-unconfirmed' ? 'The browser has yet to confirm that recognition ended.'
++    : session.status === 'reconnecting' ? 'Speech tracking will retry automatically. Your progress is saved for this session.'
++    : session.providerStatus === 'stopping' ? 'Waiting for the browser to finish stopping recognition.'
++    : session.status === 'unsupported' ? 'Speech recognition is unavailable in this browser.'
++    : session.status === 'listening' ? 'Browser speech recognition is listening.'
++    : session.status === 'paused' ? 'Resume to continue speech tracking.'
++    : 'Start listening to follow your speech.'
++  const startDemo = () => { session.stop(); setDemo(true); setDemoPaused(false); setSecondsDemo(0) }
+   const demoCursor = demoCursorAt(secondsDemo, settings.pace, wordCount)
+   const displayIndex = demo ? Math.min(wordCount - 1, demoCursor) : alignment.currentTokenIndex ?? 0
+   const progress = readingProgress(wordCount, demo ? demoCursor : alignment.committedCursor)
+@@ -433,7 +459,7 @@ function StudioPage({ title, text, settings, setSettings, onExit, onBack, reduce
+     const bounds = word.getBoundingClientRect()
+     if (bounds.top < window.innerHeight * 0.2 || bounds.bottom > window.innerHeight * 0.75) word.scrollIntoView({ block: 'center', behavior: 'auto' })
+   }, [displayIndex, settings.autoScroll, demo, session.status])
+-  return <div className="studio-page"><div className="studio-topbar"><div className="studio-brand"><Logo light onClick={onBack} /><span className="studio-divider" /><span className="studio-breadcrumb">{session.supported ? `${title} — live speech tracking` : `${title} — browser compatibility`}</span></div><div className="studio-demo-badge"><span className={`live-dot ${session.status === 'listening' ? '' : 'studio-status-muted'}`} />{demo ? 'DEMO · NO MICROPHONE' : session.supported ? 'SPEECH READY' : 'BROWSER LIMITATION'} <span>· microphone is off until Start</span></div><div className="studio-top-actions"><IconButton label="Help"><CircleHelp size={17} /></IconButton><IconButton label="Exit presentation" onClick={endSession} disabled={ending}><X size={18} /></IconButton></div></div><div className="studio-content"><div className="studio-reading-header"><div><span className="studio-eyebrow">Reading position</span><span className="studio-position">{progress}<small>%</small></span></div><div className="studio-sentence-count">{demo ? 'Timed demo' : alignment.diagnostics.message}<span>/</span>{wordCount} words</div><div className="studio-timer"><Clock3 size={15} />{formatTimer(demo ? secondsDemo : session.elapsedSeconds)}</div></div><div className="studio-progress-line"><span style={{ width: `${progress}%` }} /></div><div className="studio-reading-grid"><div className="reading-column"><div className="reading-context">{title} <span>·</span> {demo ? 'timed demo' : session.status === 'unsupported' ? 'unsupported' : 'voice following'}</div><div className="reading-copy" style={{ fontSize: `${settings.fontSize}px` }}>{renderedPieces}</div><div className="reading-note"><span className="note-rule" />{demo ? 'Timed demo. No microphone is used.' : session.error?.message ?? 'Starting speech recognition requires microphone permission. Your browser may process audio using a remote service.'}</div></div><aside className="studio-right-rail"><div className="listen-card"><div className="listen-header"><span className="studio-eyebrow">Listening status</span><span className={`listen-state ${session.status === 'listening' ? 'is-listening' : ''}`}><span />{statusLabel}</span></div><div className="mic-orb"><div className="mic-ring mic-ring-outer" /><div className="mic-ring mic-ring-inner" /><div className="mic-core"><Mic2 size={24} /></div></div><Waveform active={session.status === 'listening' && !reduceMotion} /><div className="listen-copy">{demo ? 'Timed demo is active. No microphone is used.' : session.status === 'unsupported' ? 'Speech recognition is not available in this browser. The rest of the studio remains usable.' : session.status === 'listening' ? 'Browser speech recognition is active. Transcript processing stays provider-neutral.' : 'Press Start listening to explicitly grant microphone permission and follow your speech.'}</div>{settings.showTranscript && !demo && <div className="transcript-preview"><div><span>Live transcript</span><span className="transcript-label">{alignment.lastMatch ? alignment.lastMatch.transcript.map((item) => item.text).join(' ') : 'waiting'}</span></div><p>{alignment.diagnostics.message}</p></div>}</div><div className="scenario-card"><label>Session evidence</label><p>{demo ? demoCursor : alignment.committedCursor} of {wordCount} words {demo ? 'advanced in demo' : 'committed'} · {demo ? 0 : alignment.diagnostics.extraSpeechCount} extra words in last result · {demo ? 0 : alignment.confirmedSkips.length} skipped</p><p>{demo ? 'Recognition: off (demo)' : `Recognition: ${session.status === 'listening' ? 'active' : 'inactive'} · last alignment confidence: ${Math.round(alignment.alignmentConfidence * 100)}%`}</p></div></aside></div></div><div className="studio-controls"><div className="control-group"><button className="control-button control-button-primary" onClick={demo ? () => setDemoPaused((value) => !value) : session.status === 'listening' ? session.pause : session.status === 'paused' ? session.resume : startLive} disabled={ending || (!demo && (!session.supported || session.status === 'starting' || session.status === 'stopping'))}>{session.status === 'listening' ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}{demo ? demoPaused ? 'Resume demo' : 'Pause demo' : session.status === 'listening' ? 'Pause' : session.status === 'paused' ? 'Resume' : 'Start listening'}</button><button className="control-button" onClick={session.resume} disabled={ending || demo || session.status !== 'paused'}><Play size={15} />Resume</button><button className="control-button" onClick={() => { if (demo) { setDemo(false); setSecondsDemo(0); setDemoPaused(false) } else session.stop() }} disabled={ending}><RotateCcw size={15} />Stop</button></div><div className="control-group control-group-center"><button className="control-button" onClick={startDemo} disabled={ending}><Radio size={15} />Demo fallback</button><span className="control-hint">No microphone</span></div><div className="control-group control-group-end"><label className="studio-font-control"><Type size={14} /><input type="range" min="24" max="48" value={settings.fontSize} onChange={(event) => setSettings({ ...settings, fontSize: Number(event.target.value) })} /><span>{settings.fontSize}</span></label><IconButton label="Fullscreen" onClick={toggleFullscreen}><Maximize2 size={17} /></IconButton><button className="exit-button" onClick={endSession} disabled={ending}>{ending ? 'Finishing session…' : 'End session'} <ArrowRight size={15} /></button></div></div></div>
++  return <div className="studio-page"><div className="studio-topbar"><div className="studio-brand"><Logo light onClick={onBack} /><span className="studio-divider" /><span className="studio-breadcrumb">{session.supported ? `${title} — live speech tracking` : `${title} — browser compatibility`}</span></div><div className="studio-demo-badge" role="status"><span className={`live-dot ${session.status === 'listening' ? '' : 'studio-status-muted'}`} />{statusLabel}{providerDetail && <span> · {providerDetail}</span>}</div><div className="studio-top-actions"><IconButton label="Help"><CircleHelp size={17} /></IconButton><IconButton label="Exit presentation" onClick={endSession} disabled={ending}><X size={18} /></IconButton></div></div><div className="studio-content"><div className="studio-reading-header"><div><span className="studio-eyebrow">Reading position</span><span className="studio-position">{progress}<small>%</small></span></div><div className="studio-sentence-count">{demo ? 'Timed demo' : alignment.diagnostics.message}<span>/</span>{wordCount} words</div><div className="studio-timer"><Clock3 size={15} />{formatTimer(demo ? secondsDemo : session.elapsedSeconds)}</div></div><div className="studio-progress-line"><span style={{ width: `${progress}%` }} /></div><div className="studio-reading-grid"><div className="reading-column"><div className="reading-context">{title} <span>·</span> {demo ? 'timed demo' : session.status === 'unsupported' ? 'unsupported' : 'voice following'}</div><div className="reading-copy" style={{ fontSize: `${settings.fontSize}px` }}>{renderedPieces}</div><div className="reading-note"><span className="note-rule" />{demo ? 'Timed demo playback uses prepared text.' : 'Live speech requires microphone permission. Your browser may send audio to a remote recognition service.'}</div></div><aside className="studio-right-rail"><div className="listen-card"><div className="listen-header"><span className="studio-eyebrow">Listening status</span><span className={`listen-state ${session.status === 'listening' ? 'is-listening' : ''}`}><span />{statusLabel}</span></div><div className="mic-orb"><div className="mic-ring mic-ring-outer" /><div className="mic-ring mic-ring-inner" /><div className="mic-core"><Mic2 size={24} /></div></div><Waveform active={session.status === 'listening' && !reduceMotion} /><div className="listen-copy">{listenCopy}{!demo && session.error && <p role="status">{session.error.message}</p>}</div>{settings.showTranscript && !demo && <div className="transcript-preview"><div><span>Live transcript</span><span className="transcript-label">{alignment.lastMatch ? alignment.lastMatch.transcript.map((item) => item.text).join(' ') : 'waiting'}</span></div><p>{alignment.diagnostics.message}</p></div>}</div><div className="scenario-card"><label>Session evidence</label><p>{demo ? demoCursor : alignment.committedCursor} of {wordCount} words {demo ? 'advanced in demo' : 'committed'} · {demo ? 0 : alignment.diagnostics.extraSpeechCount} extra words in last result · {demo ? 0 : alignment.confirmedSkips.length} skipped</p><p>{!demo && `Last alignment confidence: ${Math.round(alignment.alignmentConfidence * 100)}%`}</p>{!demo && alignment.diagnostics.recoveredSequenceGap && <p>Recovered a transcript sequence gap. Missing speech may affect alignment.</p>}</div></aside></div></div><div className="studio-controls"><div className="control-group"><button className="control-button control-button-primary" onClick={demo ? () => setDemoPaused((value) => !value) : canPauseLive ? session.pause : session.status === 'paused' ? session.resume : startLive} disabled={ending || (!demo && (!session.supported || session.status === 'starting' || session.status === 'stopping'))}>{!demo && canPauseLive ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}{demo ? demoPaused ? 'Resume demo' : 'Pause demo' : canPauseLive ? 'Pause' : session.status === 'paused' ? 'Resume' : 'Start listening'}</button><button className="control-button" onClick={session.resume} disabled={ending || demo || session.status !== 'paused'}><Play size={15} />Resume</button><button className="control-button" onClick={() => { if (demo) { setDemo(false); setSecondsDemo(0); setDemoPaused(false) } else session.stop() }} disabled={ending}><RotateCcw size={15} />Stop</button></div><div className="control-group control-group-center"><button className="control-button" onClick={startDemo} disabled={ending}><Radio size={15} />Demo fallback</button></div><div className="control-group control-group-end"><label className="studio-font-control"><Type size={14} /><input type="range" min="24" max="48" value={settings.fontSize} onChange={(event) => setSettings({ ...settings, fontSize: Number(event.target.value) })} /><span>{settings.fontSize}</span></label><IconButton label="Fullscreen" onClick={toggleFullscreen}><Maximize2 size={17} /></IconButton><button className="exit-button" onClick={endSession} disabled={ending}>{ending ? 'Finishing session…' : 'End session'} <ArrowRight size={15} /></button></div></div></div>
+ }
+ 
+ function SummaryPage({ liveSummary, onPractice, onDashboard, reduceMotion }: { liveSummary: { title: string; committed: number; total: number; elapsedSeconds: number } | null; onPractice: () => void; onDashboard: () => void; reduceMotion: boolean }) {
+diff --git a/src/features/alignment/alignmentEngine.ts b/src/features/alignment/alignmentEngine.ts
+index 66c4816..71b0459 100644
+--- a/src/features/alignment/alignmentEngine.ts
++++ b/src/features/alignment/alignmentEngine.ts
+@@ -1,5 +1,5 @@
+ import { TranscriptLifecycle } from './transcriptLifecycle'
+-import { matchTranscript } from './sequenceMatcher'
++import { matchTranscript, tokenizeTranscript } from './sequenceMatcher'
+ import type {
+   AlignmentDiagnostics,
+   AlignmentOptions,
+@@ -20,8 +20,40 @@ function freeze<T>(value: T): T {
+ 
+ const defaults = { windowBack: 24, windowForward: 64, tentativeConfidence: 0.3, commitConfidence: 0.62, backwardResyncConfidence: 0.85 } as const
+ const BACKWARD_PARAGRAPH_WINDOW = 96
++const SMALL_SKIP = 3
++const LARGE_SKIP = 12
++const SEQUENCE_GAP_TIMEOUT_MS = 500
++
++function exactRun(evidence: MatchResult['evidence'], start: number): number {
++  const first = evidence[start]
++  let length = 0
++  for (let i = start; i < evidence.length; i += 1) {
++    const item = evidence[i]
++    if (item.operation !== 'match' || item.scriptTokenIndex !== first.scriptTokenIndex + length ||
++      item.transcriptWordIndex !== first.transcriptWordIndex + length) break
++    length += 1
++  }
++  return length
++}
++
++function forwardEvidence(match: MatchResult, cursor: number): 'supported' | 'unsupported' | 'provisional' {
++  let result: 'supported' | 'provisional' = 'supported'
++  for (let i = 0; i < match.evidence.length; i += 1) {
++    const item = match.evidence[i]
++    if (item.operation !== 'match' || item.scriptTokenIndex < cursor) continue
++    const gap = item.scriptTokenIndex - cursor
++    const required = gap <= SMALL_SKIP ? 1 : gap <= LARGE_SKIP ? 2 : gap <= 48 ? 3 : 4
++    const run = required === 1 ? 1 : exactRun(match.evidence, i)
++    if (run < required) return 'unsupported'
++    if (gap > LARGE_SKIP) result = 'provisional'
++    cursor = item.scriptTokenIndex + run
++    i += run - 1
++  }
++  return match.suggestedCursor > cursor ? 'unsupported' : result
++}
+ 
+ type InterimHypothesis = { readonly anchor: number; readonly event: TranscriptEvent; readonly match: MatchResult }
++type PendingJump = { readonly cursor: number; readonly skips: readonly number[]; readonly segmentId: string }
+ 
+ export class AdaptiveAlignmentEngine {
+   readonly lifecycle: TranscriptLifecycle
+@@ -29,10 +61,15 @@ export class AdaptiveAlignmentEngine {
+   private readonly options: Required<Pick<AlignmentOptions, 'windowBack' | 'windowForward' | 'tentativeConfidence' | 'commitConfidence' | 'backwardResyncConfidence'>> & Pick<AlignmentOptions, 'fillers'>
+   private state: AlignmentState
+   private readonly interimHypotheses = new Map<string, InterimHypothesis>()
++  private pendingJump: PendingJump | null = null
++  private gapDeadline: ReturnType<typeof setTimeout> | null = null
++  private needsSequenceAnchor = false
++  private readonly onSequenceRecovery: AlignmentOptions['onSequenceRecovery']
+ 
+   constructor(document: ScriptDocument, sessionId: string, options: AlignmentOptions = {}) {
+     this.document = document
+     this.lifecycle = new TranscriptLifecycle(sessionId)
++    this.onSequenceRecovery = options.onSequenceRecovery
+     this.options = {
+       windowBack: options.windowBack ?? defaults.windowBack,
+       windowForward: options.windowForward ?? defaults.windowForward,
+@@ -47,22 +84,57 @@ export class AdaptiveAlignmentEngine {
+   get currentState(): AlignmentState { return this.state }
+ 
+   ingest(input: unknown): AlignmentState {
+-    const update = this.lifecycle.ingestWithoutSnapshot(input)
+-    for (const event of update.emitted) this.processEvent(event)
+-    if (!update.accepted && update.reason !== 'duplicate-event' && update.emitted.length === 0) {
+-      this.state = freeze({ ...this.state, status: 'low-confidence', diagnostics: { ...this.state.diagnostics, message: `Transcript event rejected: ${update.reason}` } })
+-    }
++    this.applyLifecycleUpdate(this.lifecycle.ingestWithoutSnapshot(input))
+     return this.state
+   }
+ 
+-  applyLifecycleUpdate(update: TranscriptLifecycleUpdate): AlignmentState {
++  applyLifecycleUpdate(update: Omit<TranscriptLifecycleUpdate, 'snapshot'>): AlignmentState {
++    const recovered = update.recoveredSequenceGap
++    if (recovered) {
++      this.needsSequenceAnchor = true
++      this.discardTentative()
++    }
+     for (const event of update.emitted) this.processEvent(event)
++    const sequenceGap = this.lifecycle.sequenceGap
++    const recoveredSequenceGap = recovered ?? this.state.diagnostics.recoveredSequenceGap
++    let { message } = this.state.diagnostics
++    if (sequenceGap) message = `Waiting for transcript sequence ${sequenceGap.join('–')}`
++    else if (recovered) message = `Transcript sequence gap recovered (${recovered.join('–')}); skipped words across the gap are unconfirmed`
++    else if (!update.accepted && update.reason !== 'duplicate-event' && update.emitted.length === 0) {
++      this.state = freeze({ ...this.state, status: 'low-confidence' })
++      message = `Transcript event rejected: ${update.reason}`
++    }
++    this.state = freeze({ ...this.state, diagnostics: { ...this.state.diagnostics, sequenceGap, recoveredSequenceGap, message } })
++    if (!sequenceGap) this.cancelPendingSequenceRecovery()
++    else if (this.gapDeadline === null) {
++      this.gapDeadline = setTimeout(() => {
++        // Recover each remaining gap in ascending order. Each iteration drains
++        // at least one event from the bounded buffer.
++        while (this.lifecycle.sequenceGap) this.applyLifecycleUpdate(this.lifecycle.recoverSequenceGap(false))
++        this.onSequenceRecovery?.(this.state)
++      }, SEQUENCE_GAP_TIMEOUT_MS)
++    }
+     return this.state
+   }
+ 
++  cancelPendingSequenceRecovery(): void {
++    if (this.gapDeadline !== null) clearTimeout(this.gapDeadline)
++    this.gapDeadline = null
++  }
++
++  discardTentative(): void {
++    if (!this.interimHypotheses.size && !this.pendingJump && this.state.tentativeCursor === this.state.committedCursor) return
++    this.interimHypotheses.clear()
++    this.pendingJump = null
++    this.updateTentative('Transcript tracking is waiting for the next result')
++  }
++
+   reset(): AlignmentState {
++    this.cancelPendingSequenceRecovery()
+     this.lifecycle.reset()
+     this.interimHypotheses.clear()
++    this.pendingJump = null
++    this.needsSequenceAnchor = false
+     this.state = this.makeState({ status: 'reset', message: 'Alignment session reset', lastEvent: 'reset' })
+     return this.state
+   }
+@@ -70,22 +142,40 @@ export class AdaptiveAlignmentEngine {
+   private processEvent(event: TranscriptEvent): void {
+     if (event.kind === 'retract') {
+       this.interimHypotheses.delete(event.segmentId)
+-      const remaining = this.lifecycle.latestInterimSegment()
+-      this.state = freeze({ ...this.state, tentativeCursor: this.state.committedCursor, currentTokenIndex: this.document.tokens.length ? Math.min(this.document.tokens.length - 1, this.state.committedCursor) : null, pendingSkips: [], lastMatch: null, status: 'tracking', diagnostics: { ...this.state.diagnostics, lastEvent: 'retract', pendingSkipCount: 0, message: 'Interim recognition retracted' } })
+-      if (remaining) this.processEvent(remaining)
++      this.updateTentative('Interim recognition retracted', 'retract')
+       return
+     }
+ 
+     const previous = this.state
+     const activeHypothesis = this.interimHypotheses.get(event.segmentId)
+-    const anchor = activeHypothesis?.anchor ?? previous.tentativeCursor
+-    let match = matchTranscript(this.document, event.text, { cursor: anchor, windowBack: this.options.windowBack, windowForward: this.options.windowForward, fillers: this.options.fillers })
++    const pendingJump = this.pendingJump
++    const anchor = activeHypothesis?.anchor ?? (pendingJump ? previous.committedCursor : previous.tentativeCursor)
++    const transcript = tokenizeTranscript(event.text, event.segmentId, event.revision)
++    const matchAt = (cursor: number) => matchTranscript(this.document, transcript, { cursor, windowBack: this.options.windowBack, windowForward: this.options.windowForward, fillers: this.options.fillers })
++    let match = matchAt(anchor)
+     const recognitionConfidence = event.recognitionConfidence ?? 1
+     let combinedConfidence = match.confidence * recognitionConfidence
++    let corroborated: PendingJump | null = null
++    if (event.kind === 'final' && pendingJump) {
++      this.pendingJump = null
++      if (pendingJump.segmentId !== event.segmentId) {
++        const continuation = matchAt(pendingJump.cursor)
++        const competingLocal = continuation.suggestedCursor !== match.suggestedCursor && !match.ambiguous &&
++          combinedConfidence >= this.options.commitConfidence && forwardEvidence(match, previous.committedCursor) === 'supported' &&
++          match.evidence.some((item) => item.operation === 'match')
++        if (!competingLocal && !continuation.ambiguous && continuation.confidence * recognitionConfidence >= this.options.commitConfidence &&
++          continuation.evidence[0]?.scriptTokenIndex === pendingJump.cursor && exactRun(continuation.evidence, 0) >= 2 &&
++          forwardEvidence(continuation, pendingJump.cursor) === 'supported') {
++          match = continuation
++          combinedConfidence = match.confidence * recognitionConfidence
++          corroborated = pendingJump
++        }
++      }
++    }
+ 
+     if (event.kind === 'final' && anchor > this.options.windowBack && (combinedConfidence < this.options.commitConfidence || match.ambiguous)) {
+       const searchCenter = Math.max(0, anchor - Math.floor(BACKWARD_PARAGRAPH_WINDOW / 2) - this.options.windowBack)
+-      const fallback = matchTranscript(this.document, event.text, {
++      const fallback = matchTranscript(this.document, transcript, {
+         cursor: searchCenter,
+         windowBack: Math.floor(BACKWARD_PARAGRAPH_WINDOW / 2),
+         windowForward: Math.max(1, anchor - searchCenter),
+@@ -99,28 +189,31 @@ export class AdaptiveAlignmentEngine {
+       }
+     }
+ 
+-    const hasEvidence = match.evidence.length > 0
++    const hasEvidence = match.evidence.some((item) => item.operation === 'match')
+     const exactScriptIndices = new Set(match.evidence.filter((item) => item.operation === 'match').map((item) => item.scriptTokenIndex))
+-    const forwardGap = hasEvidence && match.suggestedCursor > previous.committedCursor
+-      ? Array.from({ length: match.suggestedCursor - previous.committedCursor }, (_, index) => previous.committedCursor + index).filter((index) => !exactScriptIndices.has(index)) : []
+-    const pendingSkips = event.kind === 'interim' ? forwardGap : []
++    const gapStart = corroborated?.cursor ?? previous.committedCursor
++    const forwardGap = hasEvidence && match.suggestedCursor > gapStart
++      ? Array.from({ length: match.suggestedCursor - gapStart }, (_, index) => gapStart + index).filter((index) => !exactScriptIndices.has(index)) : []
++    const support = forwardEvidence(match, gapStart)
++    let pendingSkips: readonly number[] = this.pendingJump?.skips ?? []
+     const ignoredInterimReversal = event.kind === 'interim' && match.suggestedCursor < previous.committedCursor
+     let committedCursor = previous.committedCursor
+     let tentativeCursor = previous.tentativeCursor
+     let status: AlignmentState['status'] = event.kind === 'interim' ? 'revising' : 'tracking'
+     let confirmedSkips = [...previous.confirmedSkips]
+     let message = event.kind === 'interim' ? 'Interim recognition is tentative' : 'Final transcript aligned'
+-    const recoveredSkips = event.kind === 'final' && !match.ambiguous && combinedConfidence >= this.options.commitConfidence ? confirmedSkips.filter((index) => exactScriptIndices.has(index)) : []
++    const recoveredSkips = event.kind === 'final' && support === 'supported' && !match.ambiguous && combinedConfidence >= this.options.commitConfidence ? confirmedSkips.filter((index) => exactScriptIndices.has(index)) : []
+     const onlySkippedRecovery = recoveredSkips.length > 0 && exactScriptIndices.size > 0 && [...exactScriptIndices].every((index) => confirmedSkips.includes(index))
+ 
+     if (event.kind === 'interim') {
+       this.interimHypotheses.set(event.segmentId, { anchor, event, match })
+-      if (match.ambiguous) {
++      if (match.ambiguous || support === 'unsupported') {
+         tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor)
+         status = 'low-confidence'
+-        message = 'Interim recognition was ambiguous'
++        message = match.ambiguous ? 'Interim recognition was ambiguous' : 'Interim recognition lacked evidence for a forward jump'
+       } else if (combinedConfidence >= this.options.tentativeConfidence && !ignoredInterimReversal) {
+         tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor)
++        pendingSkips = this.pendingJump?.skips ?? forwardGap
+       } else if (ignoredInterimReversal) {
+         tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor)
+         message = 'Ignored interim reversal below committed progress'
+@@ -132,37 +225,74 @@ export class AdaptiveAlignmentEngine {
+     } else if (match.ambiguous) {
+       this.interimHypotheses.delete(event.segmentId)
+       status = 'low-confidence'; tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor); message = 'Final transcript was ambiguous and was not committed'
++    } else if (support === 'unsupported') {
++      this.interimHypotheses.delete(event.segmentId)
++      status = 'low-confidence'
++      message = 'Final transcript lacked evidence for a forward jump'
+     } else if (combinedConfidence >= this.options.commitConfidence && hasEvidence) {
+       this.interimHypotheses.delete(event.segmentId)
+-      if (recoveredSkips.length > 0 && (match.suggestedCursor >= previous.committedCursor || onlySkippedRecovery)) {
+-        confirmedSkips = confirmedSkips.filter((index) => !recoveredSkips.includes(index)); message = 'Final transcript recovered previously skipped script tokens'
+-        if (match.suggestedCursor >= previous.committedCursor) { committedCursor = match.suggestedCursor; tentativeCursor = Math.max(previous.tentativeCursor, match.suggestedCursor) }
++      if (support === 'provisional') {
++        this.pendingJump = { cursor: match.suggestedCursor, skips: this.needsSequenceAnchor ? [] : forwardGap, segmentId: event.segmentId }
++        pendingSkips = forwardGap
++        status = 'revising'
++        message = 'Waiting for more speech to confirm a large forward jump'
++      } else if (match.suggestedCursor >= previous.committedCursor) {
++        committedCursor = match.suggestedCursor
++        const newSkips = this.needsSequenceAnchor ? [] : [...(corroborated?.skips ?? []), ...forwardGap]
++        confirmedSkips = Array.from(new Set([...confirmedSkips.filter((index) => !exactScriptIndices.has(index)), ...newSkips])).sort((a, b) => a - b)
++        if (committedCursor > previous.committedCursor) this.needsSequenceAnchor = false
++        if (corroborated) message = 'Subsequent speech confirmed a large forward jump'
++        else if (recoveredSkips.length) message = 'Final transcript recovered previously skipped script tokens'
++      } else if (onlySkippedRecovery) {
++        confirmedSkips = confirmedSkips.filter((index) => !exactScriptIndices.has(index))
++        message = 'Final transcript recovered previously skipped script tokens'
+       } else if (match.suggestedCursor < previous.committedCursor && combinedConfidence >= this.options.backwardResyncConfidence) {
+         committedCursor = match.suggestedCursor; tentativeCursor = match.suggestedCursor; status = 'resyncing'; message = 'Final transcript resynchronized to an earlier script section'
+         confirmedSkips = confirmedSkips.filter((index) => index < committedCursor && !exactScriptIndices.has(index))
+-      } else if (match.suggestedCursor >= previous.committedCursor) {
+-        committedCursor = match.suggestedCursor; tentativeCursor = Math.max(previous.tentativeCursor, match.suggestedCursor); confirmedSkips = Array.from(new Set([...confirmedSkips, ...forwardGap])).sort((a, b) => a - b)
+       } else { status = 'low-confidence'; message = 'Backward final result did not pass resynchronization gate' }
+     } else {
+       this.interimHypotheses.delete(event.segmentId); status = 'low-confidence'; tentativeCursor = this.recomputeTentativeCursor(previous.committedCursor); message = 'Final transcript below alignment confidence gate'
+     }
+ 
+     if (event.kind === 'final') tentativeCursor = Math.max(committedCursor, this.recomputeTentativeCursor(committedCursor))
+-    const diagnostics: AlignmentDiagnostics = { lastEvent: event.kind, ignoredInterimReversal, pendingSkipCount: pendingSkips.length, extraSpeechCount: match.insertionCount, ambiguous: match.ambiguous, message }
++    const diagnostics: AlignmentDiagnostics = { ...previous.diagnostics, lastEvent: event.kind, ignoredInterimReversal, pendingSkipCount: pendingSkips.length, extraSpeechCount: match.insertionCount, ambiguous: match.ambiguous, message }
+     this.state = freeze({ sessionId: this.lifecycle.sessionId, scriptId: this.document.scriptId, committedCursor: Math.max(0, Math.min(this.document.tokens.length, committedCursor)), tentativeCursor: Math.max(0, Math.min(this.document.tokens.length, tentativeCursor)), pendingSkips, confirmedSkips, currentTokenIndex: this.document.tokens.length === 0 ? null : Math.min(this.document.tokens.length - 1, Math.max(0, tentativeCursor)), status, recognitionConfidence, alignmentConfidence: match.confidence, lastMatch: match, diagnostics })
+   }
+ 
++  private updateTentative(message: string, lastEvent = this.state.diagnostics.lastEvent): void {
++    const { committedCursor } = this.state
++    const tentativeCursor = this.recomputeTentativeCursor(committedCursor)
++    const remaining = [...this.interimHypotheses.values()].reverse().find((hypothesis) =>
++      hypothesis.match.suggestedCursor === tentativeCursor && this.canShowInterim(hypothesis, committedCursor))
++    const exactIndices = new Set(remaining?.match.evidence.filter((item) => item.operation === 'match').map((item) => item.scriptTokenIndex))
++    const pendingSkips = this.pendingJump?.skips ?? Array.from({ length: tentativeCursor - committedCursor }, (_, index) => committedCursor + index)
++      .filter((index) => !exactIndices.has(index))
++    this.state = freeze({
++      ...this.state,
++      tentativeCursor,
++      currentTokenIndex: this.document.tokens.length ? Math.min(this.document.tokens.length - 1, tentativeCursor) : null,
++      pendingSkips,
++      lastMatch: remaining?.match ?? null,
++      status: 'tracking',
++      diagnostics: { ...this.state.diagnostics, lastEvent, pendingSkipCount: pendingSkips.length, message },
++    })
++  }
++
+   private recomputeTentativeCursor(base: number): number {
+-    let cursor = base
++    let cursor = Math.max(base, this.pendingJump?.cursor ?? base)
+     for (const hypothesis of this.interimHypotheses.values()) {
+-      const { match, event } = hypothesis
+-      if (!match.ambiguous && match.confidence * (event.recognitionConfidence ?? 1) >= this.options.tentativeConfidence && match.suggestedCursor >= base) cursor = Math.max(cursor, match.suggestedCursor)
++      if (this.canShowInterim(hypothesis, base)) cursor = Math.max(cursor, hypothesis.match.suggestedCursor)
+     }
+     return cursor
+   }
+ 
++  private canShowInterim({ match, event }: InterimHypothesis, base: number): boolean {
++    return !match.ambiguous && match.suggestedCursor >= base && forwardEvidence(match, base) !== 'unsupported' &&
++      match.confidence * (event.recognitionConfidence ?? 1) >= this.options.tentativeConfidence
++  }
++
+   private makeState(partial: Partial<AlignmentDiagnostics> & { status: AlignmentState['status']; message: string }): AlignmentState {
+-    const diagnostics: AlignmentDiagnostics = { lastEvent: partial.lastEvent ?? null, ignoredInterimReversal: partial.ignoredInterimReversal ?? false, pendingSkipCount: partial.pendingSkipCount ?? 0, extraSpeechCount: partial.extraSpeechCount ?? 0, ambiguous: partial.ambiguous ?? false, message: partial.message }
++    const diagnostics: AlignmentDiagnostics = { lastEvent: partial.lastEvent ?? null, ignoredInterimReversal: partial.ignoredInterimReversal ?? false, pendingSkipCount: partial.pendingSkipCount ?? 0, extraSpeechCount: partial.extraSpeechCount ?? 0, ambiguous: partial.ambiguous ?? false, sequenceGap: null, recoveredSequenceGap: null, message: partial.message }
+     return freeze({ sessionId: this.lifecycle.sessionId, scriptId: this.document.scriptId, committedCursor: 0, tentativeCursor: 0, pendingSkips: [], confirmedSkips: [], currentTokenIndex: this.document.tokens.length ? 0 : null, status: partial.status, recognitionConfidence: 0, alignmentConfidence: 0, lastMatch: null, diagnostics })
+   }
+ }
+diff --git a/src/features/alignment/sequenceMatcher.ts b/src/features/alignment/sequenceMatcher.ts
+index 69044a0..43e1a2b 100644
+--- a/src/features/alignment/sequenceMatcher.ts
++++ b/src/features/alignment/sequenceMatcher.ts
+@@ -47,6 +47,7 @@ const CHOICE_DIAG = 1
+ const CHOICE_INSERT = 2
+ const DELETION_COST = 0.3
+ const SUBSTITUTION_COST = 1.25
++const MAX_CHUNK_WORDS = 48
+ 
+ function alignCandidate(
+   document: ScriptDocument,
+@@ -175,10 +176,56 @@ export interface MatcherOptions {
+ export function matchTranscript(document: ScriptDocument, input: string | readonly TranscriptWord[], options: MatcherOptions = {}): MatchResult {
+   const transcript = typeof input === 'string' ? tokenizeTranscript(input) : input
+   const cursor = Math.max(0, Math.min(document.tokens.length, options.cursor ?? 0))
+-  const windowBack = Math.max(1, options.windowBack ?? 24)
++  const windowForward = Math.max(1, options.windowForward ?? 64)
++  const chunkLimit = Math.min(MAX_CHUNK_WORDS, Math.max(1, Math.floor(windowForward * 0.75)))
++  if (transcript.length <= windowForward || document.tokens.length === 0) {
++    return matchWindow(document, transcript, cursor, options)
++  }
++
++  const chunkCount = Math.ceil(transcript.length / chunkLimit)
++  const chunks: MatchResult[] = []
++  let nextCursor = cursor
++  for (let chunk = 0; chunk < chunkCount; chunk += 1) {
++    const start = Math.floor(chunk * transcript.length / chunkCount)
++    const end = Math.floor((chunk + 1) * transcript.length / chunkCount)
++    const result = matchWindow(document, transcript.slice(start, end), nextCursor, chunk === 0 ? options : { ...options, windowBack: 0 })
++    const evidence = result.evidence.map((item) => ({ ...item, transcriptWordIndex: start + item.transcriptWordIndex }))
++    chunks.push({
++      ...result,
++      evidence,
++      operations: result.operations.map((item) => ({ ...item, transcriptWordIndex: item.transcriptWordIndex === null ? null : start + item.transcriptWordIndex })),
++      candidates: result.candidates.map((item) => ({
++        ...item,
++        evidence: item.evidence.map((match) => ({ ...match, transcriptWordIndex: start + match.transcriptWordIndex })),
++      })),
++    })
++    if (result.ambiguous || result.confidence === 0) break
++    nextCursor = result.suggestedCursor
++  }
++
++  const last = chunks[chunks.length - 1]
++  const validChain = !last.ambiguous && last.confidence > 0
++  return freeze({
++    transcript: [...transcript],
++    scriptRange: [chunks[0].scriptRange[0], last.scriptRange[1]],
++    suggestedCursor: validChain ? last.suggestedCursor : cursor,
++    score: chunks.reduce((sum, chunk) => sum + chunk.score, 0),
++    confidence: chunks.reduce((minimum, chunk) => Math.min(minimum, chunk.confidence), 1),
++    ambiguous: last.ambiguous,
++    candidates: last.candidates,
++    evidence: chunks.flatMap((chunk) => chunk.evidence),
++    operations: chunks.flatMap((chunk) => chunk.operations),
++    insertionCount: chunks.reduce((sum, chunk) => sum + chunk.insertionCount, 0),
++    deletionCount: chunks.reduce((sum, chunk) => sum + chunk.deletionCount, 0),
++    substitutionCount: chunks.reduce((sum, chunk) => sum + chunk.substitutionCount, 0),
++  })
++}
++
++function matchWindow(document: ScriptDocument, transcript: readonly TranscriptWord[], cursor: number, options: MatcherOptions): MatchResult {
++  const windowBack = Math.max(0, options.windowBack ?? 24)
+   const windowForward = Math.max(1, options.windowForward ?? 64)
+   const fillers = new Set(options.fillers ?? [...defaultFillers])
+-  if (transcript.length === 0 || document.tokens.length === 0) {
++  if (transcript.length === 0 || document.tokens.length === 0 || cursor - windowBack >= document.tokens.length) {
+     return freeze({ transcript: [...transcript], scriptRange: [cursor, cursor], suggestedCursor: cursor, score: 0, confidence: 0, ambiguous: false, candidates: [], evidence: [], operations: [], insertionCount: 0, deletionCount: 0, substitutionCount: 0 })
+   }
+ 
+diff --git a/src/features/alignment/transcriptLifecycle.ts b/src/features/alignment/transcriptLifecycle.ts
+index 41d9bcb..2f76784 100644
+--- a/src/features/alignment/transcriptLifecycle.ts
++++ b/src/features/alignment/transcriptLifecycle.ts
+@@ -7,6 +7,8 @@ import type {
+   TranscriptSegment,
+ } from './types'
+ 
++const MAX_PENDING_EVENTS = 32
++
+ function freeze<T>(value: T): T {
+   if (value && typeof value === 'object' && !Object.isFrozen(value)) Object.freeze(value)
+   return value
+@@ -71,7 +73,7 @@ export function validateTranscriptEvent(value: unknown): TranscriptEvent {
+   const event = value as Record<string, unknown>
+   if (typeof event.sessionId !== 'string' || !event.sessionId.trim()) throw new TranscriptEventValidationError('sessionId is required')
+   if (typeof event.segmentId !== 'string' || !event.segmentId.trim()) throw new TranscriptEventValidationError('segmentId is required')
+-  if (!Number.isInteger(event.revision) || (event.revision as number) < 0) throw new TranscriptEventValidationError('revision must be a non-negative integer')
++  if (!Number.isSafeInteger(event.revision) || (event.revision as number) < 0) throw new TranscriptEventValidationError('revision must be a non-negative safe integer')
+   if (event.kind !== 'interim' && event.kind !== 'final' && event.kind !== 'retract') throw new TranscriptEventValidationError('kind must be interim, final, or retract')
+   if (typeof event.text !== 'string') throw new TranscriptEventValidationError('text must be a string')
+   if (event.kind === 'retract' && event.text !== '') throw new TranscriptEventValidationError('retraction text must be empty')
+@@ -79,10 +81,13 @@ export function validateTranscriptEvent(value: unknown): TranscriptEvent {
+   if (!isOptionalFiniteNumber(event.providerTimestampMs) || (event.providerTimestampMs !== undefined && (event.providerTimestampMs as number) < 0)) {
+     throw new TranscriptEventValidationError('providerTimestampMs must be a non-negative number')
+   }
+-  if (event.receiveSequence !== undefined && (!Number.isInteger(event.receiveSequence) || (event.receiveSequence as number) < 0)) {
+-    throw new TranscriptEventValidationError('receiveSequence must be a non-negative integer')
++  if (event.receiveSequence !== undefined && (!Number.isSafeInteger(event.receiveSequence) || (event.receiveSequence as number) < 0)) {
++    throw new TranscriptEventValidationError('receiveSequence must be a non-negative safe integer')
+   }
+-  if (!isOptionalFiniteNumber(event.recognitionConfidence) || (event.recognitionConfidence !== undefined && ((event.recognitionConfidence as number) < 0 || (event.recognitionConfidence as number) > 1))) {
++  const observedConfidence = event.recognitionConfidence
++  const recognitionConfidence = typeof observedConfidence === 'number' && !Number.isFinite(observedConfidence)
++    ? undefined : observedConfidence
++  if (!isOptionalFiniteNumber(recognitionConfidence) || (recognitionConfidence !== undefined && (recognitionConfidence < 0 || recognitionConfidence > 1))) {
+     throw new TranscriptEventValidationError('recognitionConfidence must be between 0 and 1')
+   }
+   return freeze({
+@@ -95,7 +100,7 @@ export function validateTranscriptEvent(value: unknown): TranscriptEvent {
+     ...(event.provider === undefined ? {} : { provider: event.provider }),
+     ...(event.providerTimestampMs === undefined ? {} : { providerTimestampMs: event.providerTimestampMs }),
+     ...(event.receiveSequence === undefined ? {} : { receiveSequence: event.receiveSequence }),
+-    ...(event.recognitionConfidence === undefined ? {} : { recognitionConfidence: event.recognitionConfidence }),
++    ...(recognitionConfidence === undefined ? {} : { recognitionConfidence }),
+   } as TranscriptEvent)
+ }
+ 
+@@ -109,7 +114,6 @@ export class TranscriptLifecycle {
+   private readonly segmentsById = new Map<string, TranscriptSegment>()
+   private readonly sealed = new Set<string>()
+   private readonly pending = new Map<number, TranscriptEvent>()
+-  private readonly pendingEventKeys = new Set<string>()
+   private readonly pendingSequences: number[] = []
+   private readonly seenKeys = new Set<string>()
+   private expectedSequence = 0
+@@ -126,7 +130,7 @@ export class TranscriptLifecycle {
+     return this.ingestInternal(input, true)
+   }
+ 
+-  ingestWithoutSnapshot(input: unknown): Pick<TranscriptLifecycleUpdate, 'accepted' | 'reason' | 'emitted'> {
++  ingestWithoutSnapshot(input: unknown): Omit<TranscriptLifecycleUpdate, 'snapshot'> {
+     return this.ingestInternal(input, false)
+   }
+ 
+@@ -149,16 +153,16 @@ export class TranscriptLifecycle {
+     if (event.sessionId !== this.session) return this.update(false, 'session-mismatch', [], [], null, includeSnapshot)
+ 
+     const key = this.eventKey(event)
+-    if (this.seenKeys.has(key) || this.pendingEventKeys.has(key)) {
+-      return this.update(false, 'duplicate-event', [], [], this.currentGap(), includeSnapshot)
+-    }
+     if (event.receiveSequence !== undefined) {
+       const pending = this.pending.get(event.receiveSequence)
+-      if (pending) return this.update(false, 'sequence-collision', [], [], this.currentGap(), includeSnapshot)
+-      if (event.receiveSequence < this.expectedSequence) return this.update(false, 'sequence-regression', [], [], null, includeSnapshot)
++      if (pending) return this.update(false, sameEvent(pending, event) ? 'duplicate-event' : 'sequence-collision', [], [], this.currentGap(), includeSnapshot)
++      if (event.receiveSequence < this.expectedSequence) {
++        return this.update(false, this.seenKeys.has(key) ? 'duplicate-event' : 'sequence-regression', [], [], this.currentGap(), includeSnapshot)
++      }
+       if (event.receiveSequence > this.expectedSequence) {
+-        this.buffer(event, key)
+-        return this.update(true, 'accepted', [], [], this.makeGap(this.expectedSequence, event.receiveSequence - 1), includeSnapshot)
++        this.buffer(event)
++        if (this.pending.size >= MAX_PENDING_EVENTS) return this.recoverSequenceGap(includeSnapshot)
++        return this.update(true, 'accepted', [], [], this.currentGap(), includeSnapshot)
+       }
+ 
+       const emitted: TranscriptEvent[] = []
+@@ -175,30 +179,32 @@ export class TranscriptLifecycle {
+       return this.update(reason === null, reason ?? 'accepted', emitted, rejected, this.currentGap(), includeSnapshot)
+     }
+ 
+-    const reason = this.applicationRejection(event)
++    const bufferedDuplicate = [...this.pending.values()].some((pending) => this.eventKey(pending) === key)
++    const reason = bufferedDuplicate ? 'duplicate-event' : this.applicationRejection(event)
+     if (reason) return this.update(false, reason, [], [], null, includeSnapshot)
+     const emitted = [this.apply(event)]
+     this.seenKeys.add(key)
+     return this.update(true, 'accepted', emitted, [], null, includeSnapshot)
+   }
+ 
+-  recoverSequenceGap(): TranscriptLifecycleUpdate {
+-    const next = peekMinHeap(this.pendingSequences, this.pending)
+-    if (next === undefined) return this.update(false, 'sequence-regression', [], [], null, true)
+-    this.expectedSequence = next
++  recoverSequenceGap(includeSnapshot = true): TranscriptLifecycleUpdate {
++    const gap = this.currentGap()
++    if (!gap) return this.update(false, 'sequence-regression', [], [], null, includeSnapshot)
++    this.expectedSequence = gap[1] + 1
+     this.cachedSnapshot = null
+     const emitted: TranscriptEvent[] = []
+     const rejected: TranscriptBufferedRejection[] = []
+     this.drain(emitted, rejected)
+-    return this.update(true, 'accepted', emitted, rejected, this.currentGap(), true)
++    return this.update(true, 'accepted', emitted, rejected, this.currentGap(), includeSnapshot, gap)
+   }
+ 
++  get sequenceGap(): readonly [number, number] | null { return this.currentGap() }
++
+   reset(sessionId = this.session): TranscriptLifecycleSnapshot {
+     if (sessionId !== this.session) throw new Error('A lifecycle cannot reset to another session')
+     this.segmentsById.clear()
+     this.sealed.clear()
+     this.pending.clear()
+-    this.pendingEventKeys.clear()
+     this.pendingSequences.length = 0
+     this.seenKeys.clear()
+     this.expectedSequence = 0
+@@ -224,14 +230,14 @@ export class TranscriptLifecycle {
+     return `${event.segmentId}:${event.revision}:${event.kind}:${event.text}`
+   }
+ 
+-  private buffer(event: TranscriptEvent, key: string): void {
++  private buffer(event: TranscriptEvent): void {
+     this.pending.set(event.receiveSequence!, event)
+-    this.pendingEventKeys.add(key)
+     pushMinHeap(this.pendingSequences, event.receiveSequence!)
+     this.cachedSnapshot = null
+   }
+ 
+-  private applicationRejection(event: TranscriptEvent): 'stale-revision' | 'sealed-segment' | 'revision-conflict' | null {
++  private applicationRejection(event: TranscriptEvent): TranscriptBufferedRejection['reason'] | null {
++    if (this.seenKeys.has(this.eventKey(event))) return 'duplicate-event'
+     const current = this.segmentsById.get(event.segmentId)
+     if (current && event.revision < current.revision) return 'stale-revision'
+     if (this.sealed.has(event.segmentId)) return 'sealed-segment'
+@@ -247,7 +253,6 @@ export class TranscriptLifecycle {
+       popMinHeap(this.pendingSequences)
+       const next = this.pending.get(sequence)!
+       this.pending.delete(sequence)
+-      this.pendingEventKeys.delete(this.eventKey(next))
+       const reason = this.applicationRejection(next)
+       if (reason) rejected.push(this.rejection(next, reason))
+       else {
+@@ -258,7 +263,7 @@ export class TranscriptLifecycle {
+     }
+   }
+ 
+-  private rejection(event: TranscriptEvent, reason: 'stale-revision' | 'sealed-segment' | 'revision-conflict'): TranscriptBufferedRejection {
++  private rejection(event: TranscriptEvent, reason: TranscriptBufferedRejection['reason']): TranscriptBufferedRejection {
+     return Object.freeze({ receiveSequence: event.receiveSequence!, segmentId: event.segmentId, revision: event.revision, reason })
+   }
+ 
+@@ -286,6 +291,7 @@ export class TranscriptLifecycle {
+     rejectedBuffered: readonly TranscriptBufferedRejection[],
+     sequenceGap: readonly [number, number] | null,
+     includeSnapshot = true,
++    recoveredSequenceGap: readonly [number, number] | null = null,
+   ): TranscriptLifecycleUpdate {
+     return Object.freeze({
+       accepted,
+@@ -294,6 +300,7 @@ export class TranscriptLifecycle {
+       rejectedBuffered: Object.freeze([...rejectedBuffered]),
+       bufferedCount: this.pending.size,
+       sequenceGap: sequenceGap ? this.makeGap(sequenceGap[0], sequenceGap[1]) : null,
++      recoveredSequenceGap,
+       snapshot: includeSnapshot ? this.snapshot() : undefined as unknown as TranscriptLifecycleSnapshot,
+     })
+   }
+diff --git a/src/features/alignment/types.ts b/src/features/alignment/types.ts
+index b4e16d6..ed55ff3 100644
+--- a/src/features/alignment/types.ts
++++ b/src/features/alignment/types.ts
+@@ -49,6 +49,7 @@ export interface TranscriptLifecycleUpdate {
+   readonly rejectedBuffered: readonly TranscriptBufferedRejection[]
+   readonly bufferedCount: number
+   readonly sequenceGap: readonly [number, number] | null
++  readonly recoveredSequenceGap: readonly [number, number] | null
+   readonly snapshot: TranscriptLifecycleSnapshot
+ }
+ 
+@@ -75,7 +76,7 @@ export interface TranscriptBufferedRejection {
+   readonly receiveSequence: number
+   readonly segmentId: string
+   readonly revision: number
+-  readonly reason: 'stale-revision' | 'sealed-segment' | 'revision-conflict'
++  readonly reason: 'duplicate-event' | 'stale-revision' | 'sealed-segment' | 'revision-conflict'
+ }
+ 
+ export interface TranscriptSegment {
+@@ -148,6 +149,8 @@ export interface AlignmentDiagnostics {
+   readonly pendingSkipCount: number
+   readonly extraSpeechCount: number
+   readonly ambiguous: boolean
++  readonly sequenceGap: readonly [number, number] | null
++  readonly recoveredSequenceGap: readonly [number, number] | null
+   readonly message: string
+ }
+ 
+@@ -173,4 +176,5 @@ export interface AlignmentOptions {
+   readonly commitConfidence?: number
+   readonly backwardResyncConfidence?: number
+   readonly fillers?: readonly string[]
++  readonly onSequenceRecovery?: (state: AlignmentState) => void
+ }
+diff --git a/src/features/presentation/usePresentationSession.ts b/src/features/presentation/usePresentationSession.ts
+index aa2bdc4..638892a 100644
+--- a/src/features/presentation/usePresentationSession.ts
++++ b/src/features/presentation/usePresentationSession.ts
+@@ -4,12 +4,29 @@ import type { AlignmentState, ScriptDocument } from '../alignment'
+ import { BrowserSpeechProvider, TranscriptAdapter } from '../speech/speechProvider'
+ import type { SpeechProvider, SpeechProviderError, SpeechProviderStatus } from '../speech/types'
+ 
+-export type PresentationSessionStatus = 'idle' | 'starting' | 'listening' | 'paused' | 'stopping' | 'stopped' | 'error' | 'unsupported'
++export type PresentationSessionStatus = 'idle' | 'starting' | 'listening' | 'reconnecting' | 'paused' | 'stopping' | 'stopped' | 'error' | 'unsupported'
+ export type PresentationSessionSnapshot = { readonly status: PresentationSessionStatus; readonly providerStatus: SpeechProviderStatus; readonly error: SpeechProviderError | null; readonly alignment: AlignmentState; readonly startedAt: number | null; readonly elapsedSeconds: number }
+ export type PresentationSessionOptions = { readonly provider?: SpeechProvider; readonly language?: string }
+ 
+ const STOP_GRACE_MS = 1000
+ const FINISH_GRACE_MS = 1200
++const INITIAL_RETRY_MS = 500
++const MAX_RETRY_MS = 4000
++const MAX_RETRIES = 5
++
++type RunIntent = 'listen' | 'pause' | 'stop' | 'finish' | 'failure' | 'reset' | 'dispose'
++type SessionRun = {
++  intent: RunIntent
++  readonly done: Promise<void>
++  readonly resolve: () => void
++  deadline: ReturnType<typeof setTimeout> | null
++  aborting: boolean
++  failure: SpeechProviderError | null
++}
++
++function isRetryable(error: SpeechProviderError): boolean {
++  return error.recoverable && (error.code === 'no-speech' || error.code === 'network')
++}
+ 
+ export class PresentationSessionController {
+   readonly document: ScriptDocument
+@@ -18,26 +35,26 @@ export class PresentationSessionController {
+   private snapshotValue: PresentationSessionSnapshot
+   private readonly listeners = new Set<() => void>()
+   private timer: ReturnType<typeof setInterval> | null = null
+-  private stopDeadline: ReturnType<typeof setTimeout> | null = null
+-  private finishDeadline: ReturnType<typeof setTimeout> | null = null
++  private retryTimer: ReturnType<typeof setTimeout> | null = null
++  private retryCount = 0
++  private run: SessionRun | null = null
++  private unconfirmedRun: SessionRun | null = null
++  private startRequest = 0
+   private finishPromise: Promise<PresentationSessionSnapshot> | null = null
+-  private finishResolver: (() => void) | null = null
+-  private generation = 0
+   private disposed = false
+   private activeSince: number | null = null
+   private accumulatedMs = 0
+-  private preserveOnStart = false
+   private language: string
+ 
+   constructor(
+     text: string,
+-    private readonly sessionId: string,
++    sessionId: string,
+     private readonly provider: SpeechProvider = new BrowserSpeechProvider(),
+     language = 'en-US',
+   ) {
+     this.language = language.trim() || 'en-US'
+     this.document = prepareScript(`script-${sessionId}`, `revision-${sessionId}`, text)
+-    this.engine = new AdaptiveAlignmentEngine(this.document, sessionId)
++    this.engine = new AdaptiveAlignmentEngine(this.document, sessionId, { onSequenceRecovery: () => this.update({}) })
+     this.adapter = new TranscriptAdapter(sessionId, provider.id ?? provider.support.providerId ?? 'browser-speech', this.language)
+     this.snapshotValue = { status: provider.support.supported ? 'idle' : 'unsupported', providerStatus: 'idle', error: provider.support.supported ? null : { code: 'unsupported', message: provider.support.reason ?? 'Speech recognition is unsupported.', recoverable: false }, alignment: this.engine.currentState, startedAt: null, elapsedSeconds: 0 }
+   }
+@@ -45,125 +62,261 @@ export class PresentationSessionController {
+   get snapshot(): PresentationSessionSnapshot { return this.snapshotValue }
+   get supported(): boolean { return this.provider.support.supported }
+   setLanguage(language: string): void {
+-    const normalized = language.trim() || 'en-US'
+-    this.language = normalized
+-    this.adapter.setLanguage(normalized)
++    this.language = language.trim() || 'en-US'
++    this.adapter.setLanguage(this.language)
++  }
++
++  subscribe(listener: () => void): () => void {
++    // React StrictMode can replay the subscription and cleanup on the same controller.
++    if (this.disposed) { this.disposed = false; this.reset() }
++    this.listeners.add(listener)
++    return () => this.listeners.delete(listener)
+   }
+-  subscribe(listener: () => void): () => void { if (this.disposed) { this.disposed = false; this.reset() }; this.listeners.add(listener); return () => this.listeners.delete(listener) }
+ 
+   async start(): Promise<void> {
+-    if (!this.supported || this.disposed || this.finishPromise || this.snapshotValue.status === 'starting' || this.snapshotValue.status === 'listening') return
+-    if (this.snapshotValue.status === 'paused') { await this.resume(); return }
+-    this.invalidateRun()
+-    if (!this.preserveOnStart) { this.engine.reset(); this.adapter.reset(); this.accumulatedMs = 0; this.update({ elapsedSeconds: 0, startedAt: null }) }
+-    this.preserveOnStart = false
+-    await this.beginRun()
++    if (!this.supported || this.disposed || this.finishPromise || this.run?.intent === 'listen') return
++    this.cancelRetry()
++    const request = ++this.startRequest
++    const prior = this.run
++    if (prior) {
++      prior.intent = 'stop'
++      this.forceAbort(prior)
++      await prior.done
++    }
++    if (request === this.startRequest && !this.disposed) await this.beginRun()
+   }
+ 
+   pause(): void {
+-    if (this.snapshotValue.status !== 'listening') return
+-    this.stopTimer(); this.update({ status: 'paused' }); this.provider.stop()
++    if (!['starting', 'listening', 'reconnecting'].includes(this.snapshotValue.status) || this.disposed) return
++    this.cancelRetry()
++    const run = this.run
++    this.stopTimer()
++    this.clearTentative()
++    this.update({ status: 'paused' })
++    if (run) this.requestStop(run, 'pause', STOP_GRACE_MS)
+   }
+ 
+-  async resume(): Promise<void> { if (this.snapshotValue.status !== 'paused' || this.disposed) return; this.invalidateRun(); await this.beginRun() }
++  async resume(): Promise<void> {
++    if (this.snapshotValue.status === 'paused') await this.start()
++  }
+ 
+   stop(): void {
+-    if (!this.supported || this.disposed || this.snapshotValue.status === 'unsupported' || this.snapshotValue.status === 'stopped' || this.snapshotValue.status === 'idle') return
+-    this.preserveOnStart = false; this.stopTimer()
+-    if (this.snapshotValue.status === 'paused' || this.snapshotValue.status === 'error') { this.invalidateRun(); this.update({ status: 'stopped', providerStatus: 'stopped' }); return }
+-    if (this.snapshotValue.status === 'stopping') return
+-    this.update({ status: 'stopping', providerStatus: 'stopping' }); this.provider.stop()
+-    if (this.snapshot.status !== 'stopping') return
+-    this.stopDeadline = setTimeout(() => { if (this.snapshotValue.status !== 'stopping') return; this.invalidateRun(); this.update({ status: 'stopped', providerStatus: 'stopped' }) }, STOP_GRACE_MS)
++    if (!this.supported || this.disposed || this.snapshotValue.status === 'idle') return
++    this.cancelRetry()
++    this.stopTimer()
++    this.clearTentative()
++    if (!this.run) { this.update({ status: 'stopped' }); return }
++    this.update({ status: 'stopping' })
++    this.requestStop(this.run, 'stop', STOP_GRACE_MS)
+   }
+ 
+   finish(timeoutMs = FINISH_GRACE_MS): Promise<PresentationSessionSnapshot> {
+     if (this.finishPromise) return this.finishPromise
+-    if (!this.supported || this.disposed || this.snapshotValue.status === 'unsupported' || this.snapshotValue.status === 'idle' || this.snapshotValue.status === 'stopped') return Promise.resolve(this.snapshotValue)
+-    this.preserveOnStart = false; this.stopTimer()
+-    if (this.snapshotValue.status === 'paused' || this.snapshotValue.status === 'error') {
+-      this.invalidateRun()
+-      this.update({ status: 'stopped', providerStatus: 'stopped' })
++    if (!this.supported || this.disposed || this.snapshotValue.status === 'idle') return Promise.resolve(this.snapshotValue)
++    this.cancelRetry()
++    this.stopTimer()
++    const run = this.run
++    if (!run) {
++      this.update({ status: 'stopped' })
+       return Promise.resolve(this.snapshotValue)
+     }
+-    this.update({ status: 'stopping', providerStatus: 'stopping' })
+-    this.finishPromise = new Promise<PresentationSessionSnapshot>((resolve) => {
+-      let settled = false
+-      const settle = () => {
+-        if (settled) return; settled = true
+-        this.clearDeadlines()
+-        this.finishResolver = null
+-        this.finishPromise = null
+-        this.stopTimer()
+-        this.update({ status: 'stopped', providerStatus: 'stopped' })
+-        resolve(this.snapshotValue)
+-      }
+-      this.finishResolver = settle
+-      this.finishDeadline = setTimeout(() => { this.provider.abort(); this.invalidateRun(); settle() }, timeoutMs)
+-      this.provider.stop()
++    // Only an explicit finish from a live run collects the final result
++    // generated by stop(). Pause and Stop always fence transcript events.
++    const intent = run.intent === 'listen' ? 'finish' : 'stop'
++    this.finishPromise = run.done.then(() => {
++      this.finishPromise = null
++      return this.snapshotValue
+     })
++    this.update({ status: 'stopping' })
++    this.requestStop(run, intent, timeoutMs)
+     return this.finishPromise
+   }
+ 
+   reset(): void {
+     if (this.disposed) return
+-    this.clearDeadlines()
+-    this.finishPromise = null; this.finishResolver = null; this.invalidateRun(); this.engine.reset(); this.adapter.reset(); this.accumulatedMs = 0; this.preserveOnStart = false
+-    this.update({ status: this.supported ? 'idle' : 'unsupported', providerStatus: 'idle', elapsedSeconds: 0, startedAt: null, error: null })
++    this.cancelRetry()
++    this.stopTimer()
++    const run = this.run
++    if (run) { run.intent = 'reset'; this.forceAbort(run) }
++    this.engine.reset()
++    this.adapter.reset()
++    this.accumulatedMs = 0
++    const providerStatus = run ? this.snapshotValue.providerStatus
++      : this.snapshotValue.providerStatus === 'termination-unconfirmed' ? 'termination-unconfirmed' : 'idle'
++    this.update({ status: this.supported ? 'idle' : 'unsupported', providerStatus, elapsedSeconds: 0, startedAt: null, error: null })
+   }
+ 
+-  dispose(): void { if (this.disposed) return; this.disposed = true; this.clearDeadlines(); this.finishPromise = null; this.finishResolver = null; this.invalidateRun(); this.listeners.clear() }
++  dispose(): void {
++    if (this.disposed) return
++    this.disposed = true
++    this.cancelRetry()
++    this.stopTimer()
++    this.engine.cancelPendingSequenceRecovery()
++    this.listeners.clear()
++    if (this.run) { this.run.intent = 'dispose'; this.forceAbort(this.run) }
++  }
+ 
+-  private async beginRun(): Promise<void> {
+-    const generation = ++this.generation
+-    const current = () => !this.disposed && this.generation === generation
+-    this.update({ status: 'starting', providerStatus: 'starting', error: null })
++  private async beginRun(retrying = false): Promise<void> {
++    if (this.run || this.disposed) return
++    let resolve!: () => void
++    const done = new Promise<void>((settle) => { resolve = settle })
++    const run: SessionRun = { intent: 'listen', done, resolve, deadline: null, aborting: false, failure: null }
++    this.run = run
++    this.update({ status: retrying ? 'reconnecting' : 'starting', providerStatus: 'starting', error: null })
+     try {
+       await this.provider.start({
+-        onResult: (raw) => { if (!current()) return; const event = this.adapter.adapt(raw); if (!event) return; this.engine.ingest(event); this.update({}) },
++        onResult: (raw) => {
++          if (this.run !== run || (run.intent !== 'listen' && run.intent !== 'finish')) return
++          const event = this.adapter.adapt(raw)
++          if (!event) return
++          if (event.kind !== 'retract' && run.intent === 'listen') this.retryCount = 0
++          this.engine.ingest(event)
++          this.update({})
++        },
+         onStatus: (status) => {
+-          if (!current()) return
+-          if (status === 'listening' && this.snapshotValue.status === 'starting') { if (this.snapshotValue.startedAt === null) this.update({ startedAt: Date.now() }); this.activeSince = Date.now(); this.startTimer(); this.update({ status: 'listening', providerStatus: status }) }
+-          else this.update({ providerStatus: status })
++          if (this.run !== run) return
++          if (status === 'listening' && run.intent === 'listen' && this.activeSince === null) {
++            this.activeSince = Date.now()
++            this.startTimer()
++            this.update({ status: 'listening', providerStatus: status, startedAt: this.snapshotValue.startedAt ?? this.activeSince })
++          } else if (status !== 'listening' && (status !== 'starting' || run.intent === 'listen')) {
++            this.update({ providerStatus: status })
++          }
+         },
+         onError: (error) => {
+-          if (!current()) return
+-          this.stopTimer(); this.preserveOnStart = error.recoverable
+-          this.update({ status: error.code === 'unsupported' ? 'unsupported' : 'error', providerStatus: 'error', error })
+-          if (this.finishPromise) this.finishResolver?.()
+-          else this.invalidateRun()
+-        },
+-        onEnd: () => {
+-          if (!current()) return
+-          this.stopTimer(); const previous = this.snapshotValue.status; this.preserveOnStart = previous !== 'stopping' && previous !== 'paused'
+-          if (this.stopDeadline) clearTimeout(this.stopDeadline); this.stopDeadline = null
+-          this.update({ status: previous === 'paused' ? 'paused' : 'stopped', providerStatus: 'stopped' }); this.finishResolver?.()
++          if (this.run !== run) return
++          if (this.snapshotValue.providerStatus === 'termination-unconfirmed') {
++            this.update({ error: run.failure ?? error })
++            this.completeRun(run, false)
++            return
++          }
++          if (run.intent !== 'listen') return
++          run.intent = 'failure'
++          run.failure = error
++          this.stopTimer()
++          this.clearTentative()
++          this.update({ status: isRetryable(error) ? 'reconnecting' : error.code === 'unsupported' ? 'unsupported' : 'error', error })
++          this.forceAbort(run)
+         },
++        onEnd: () => this.completeRun(run),
+       }, { language: this.language })
+     } catch (error) {
+-      if (!current()) return
+-      this.stopTimer(); this.preserveOnStart = true; this.invalidateRun(); this.update({ status: 'error', providerStatus: 'error', error: { code: 'unknown', message: error instanceof Error ? error.message : 'Could not start speech recognition.', recoverable: true } })
++      if (this.run !== run || run.intent !== 'listen') return
++      run.intent = 'failure'
++      run.failure = { code: 'unknown', message: error instanceof Error ? error.message : 'Could not start speech recognition.', recoverable: false }
++      this.forceAbort(run)
++    }
++  }
++
++  private requestStop(run: SessionRun, intent: 'pause' | 'stop' | 'finish', timeoutMs: number): void {
++    const wasListening = run.intent === 'listen'
++    run.intent = intent
++    if (run.aborting) return
++    if (run.deadline !== null) clearTimeout(run.deadline)
++    run.deadline = setTimeout(() => this.forceAbort(run), timeoutMs)
++    this.update({ providerStatus: 'stopping' })
++    if (!wasListening) return
++    try { this.provider.stop(timeoutMs) } catch { this.forceAbort(run) }
++  }
++
++  private forceAbort(run: SessionRun): void {
++    if (this.run !== run || run.aborting) return
++    run.aborting = true
++    if (run.deadline !== null) clearTimeout(run.deadline)
++    run.deadline = null
++    this.update({ providerStatus: 'stopping' })
++    try {
++      const abort = this.provider.abort()
++      if (abort) void abort.then(() => this.completeRun(run), (error: unknown) => this.abortFailed(run, error))
++      else this.completeRun(run)
++    } catch (error) {
++      this.abortFailed(run, error)
++    }
++  }
++
++  private abortFailed(run: SessionRun, error: unknown): void {
++    if (this.run !== run) return
++    this.update({ error: run.failure ?? { code: 'service-error', message: error instanceof Error ? error.message : 'Speech recognition could not be stopped.', recoverable: false } })
++    this.completeRun(run, false)
++  }
++
++  private completeRun(run: SessionRun, terminated = true): void {
++    if (terminated && this.unconfirmedRun === run) {
++      this.unconfirmedRun = null
++      if (!this.run) this.update({ providerStatus: 'stopped' })
++    }
++    if (this.run !== run) return
++    this.run = null
++    if (!terminated) this.unconfirmedRun ??= run
++    if (run.deadline !== null) clearTimeout(run.deadline)
++    run.resolve()
++    this.stopTimer()
++    if (run.intent === 'listen' || run.intent === 'finish') this.clearTentative()
++    this.update({ providerStatus: terminated ? 'stopped' : 'termination-unconfirmed' })
++    if (run.intent === 'listen' || run.intent === 'failure') {
++      if (terminated && (!run.failure || isRetryable(run.failure))) this.scheduleRetry(run.failure)
++      else this.update({
++        status: run.failure?.code === 'unsupported' ? 'unsupported' : 'error',
++        error: run.failure ?? this.snapshotValue.error,
++      })
++    } else if (run.intent === 'stop' || run.intent === 'finish') this.update({ status: 'stopped' })
++  }
++
++  private scheduleRetry(error: SpeechProviderError | null): void {
++    if (this.retryCount >= MAX_RETRIES) {
++      this.update({ status: 'error', error: { code: error?.code ?? 'service-error', message: 'Speech recognition could not reconnect after five attempts. Start listening to try again.', recoverable: true } })
++      return
+     }
++    const delay = Math.min(INITIAL_RETRY_MS * 2 ** this.retryCount, MAX_RETRY_MS)
++    this.retryCount += 1
++    this.update({ status: 'reconnecting', error })
++    this.retryTimer = setTimeout(() => {
++      this.retryTimer = null
++      if (!this.disposed && this.snapshotValue.status === 'reconnecting') void this.beginRun(true)
++    }, delay)
++  }
++
++  private cancelRetry(): void {
++    this.startRequest += 1
++    if (this.retryTimer !== null) clearTimeout(this.retryTimer)
++    this.retryTimer = null
++    this.retryCount = 0
+   }
+ 
+-  private clearDeadlines(): void {
+-    if (this.stopDeadline) clearTimeout(this.stopDeadline); this.stopDeadline = null
+-    if (this.finishDeadline) clearTimeout(this.finishDeadline); this.finishDeadline = null
++  private clearTentative(): void {
++    for (const event of this.adapter.retractInterims()) this.engine.ingest(event)
++    this.engine.discardTentative()
++    this.engine.cancelPendingSequenceRecovery()
+   }
++
+   private startTimer(): void {
+-    if (this.timer) clearInterval(this.timer)
++    if (this.timer !== null) clearInterval(this.timer)
+     this.timer = setInterval(() => {
+       const elapsedSeconds = Math.floor((this.accumulatedMs + (this.activeSince === null ? 0 : Date.now() - this.activeSince)) / 1000)
+       if (elapsedSeconds !== this.snapshotValue.elapsedSeconds) this.update({ elapsedSeconds })
+     }, 1000)
+   }
+-  private stopTimer(): void { if (this.activeSince !== null) { this.accumulatedMs += Date.now() - this.activeSince; this.activeSince = null }; if (this.timer) clearInterval(this.timer); this.timer = null; const elapsedSeconds = Math.floor(this.accumulatedMs / 1000); if (elapsedSeconds !== this.snapshotValue.elapsedSeconds) this.update({ elapsedSeconds }) }
+-  private invalidateRun(): void { this.generation += 1; this.clearDeadlines(); this.stopTimer(); this.provider.abort() }
+-  private update(changes: Partial<PresentationSessionSnapshot>): void { this.snapshotValue = { ...this.snapshotValue, ...changes, alignment: this.engine.currentState }; if (!this.disposed) for (const listener of this.listeners) listener() }
++
++  private stopTimer(): void {
++    if (this.activeSince !== null) {
++      this.accumulatedMs += Date.now() - this.activeSince
++      this.activeSince = null
++    }
++    if (this.timer !== null) clearInterval(this.timer)
++    this.timer = null
++    const elapsedSeconds = Math.floor(this.accumulatedMs / 1000)
++    if (elapsedSeconds !== this.snapshotValue.elapsedSeconds) this.update({ elapsedSeconds })
++  }
++
++  private update(changes: Partial<PresentationSessionSnapshot>): void {
++    this.snapshotValue = { ...this.snapshotValue, ...changes, alignment: this.engine.currentState }
++    if (!this.disposed) for (const listener of this.listeners) listener()
++  }
+ }
+ 
+ export function usePresentationSession(text: string, optionsOrProvider?: SpeechProvider | PresentationSessionOptions) {
+-  const provider = optionsOrProvider && 'start' in optionsOrProvider ? optionsOrProvider : optionsOrProvider?.provider
++  const suppliedProvider = optionsOrProvider && 'start' in optionsOrProvider ? optionsOrProvider : optionsOrProvider?.provider
++  const provider = useMemo(() => suppliedProvider ?? new BrowserSpeechProvider(), [suppliedProvider])
+   const language = optionsOrProvider && !('start' in optionsOrProvider) ? optionsOrProvider.language : undefined
+   const sessionId = useMemo(() => crypto.randomUUID(), [text])
+   const controller = useMemo(() => new PresentationSessionController(text, sessionId, provider, language), [text, sessionId, provider])
+diff --git a/src/features/speech/browserSpeechProvider.ts b/src/features/speech/browserSpeechProvider.ts
+index 5f11bb6..6747e20 100644
+--- a/src/features/speech/browserSpeechProvider.ts
++++ b/src/features/speech/browserSpeechProvider.ts
+@@ -5,9 +5,20 @@ type RecognitionEvent = { readonly resultIndex: number; readonly results: ArrayL
+ type RecognitionLike = { continuous: boolean; interimResults: boolean; lang: string; onresult: ((event: RecognitionEvent) => void) | null; onerror: ((event: { readonly error?: string }) => void) | null; onend: (() => void) | null; onstart: (() => void) | null; start: () => void; stop: () => void; abort: () => void }
+ type RecognitionConstructor = new () => RecognitionLike
+ type SpeechWindow = Window & { readonly SpeechRecognition?: RecognitionConstructor; readonly webkitSpeechRecognition?: RecognitionConstructor }
+-type Run = { readonly id: number; readonly recognition: RecognitionLike; readonly handlers: SpeechProviderHandlers; readonly ended: Promise<void>; resolveEnd: () => void; endNotified: boolean; readonly interimIndexes: Set<number> }
++type Run = {
++  readonly id: number
++  readonly recognition: RecognitionLike
++  readonly handlers: SpeechProviderHandlers
++  readonly ended: Promise<void>
++  readonly resolveEnd: () => void
++  readonly interimIndexes: Set<number>
++  phase: 'running' | 'stopping' | 'aborting' | 'unconfirmed'
++  deadline: ReturnType<typeof setTimeout> | null
++  terminationError?: Error
++}
+ 
+-const TERMINATION_TIMEOUT_MS = 350
++const STOP_GRACE_MS = 1000
++const ABORT_GRACE_MS = 350
+ 
+ export function detectSpeechSupport(target: Window = window): SpeechSupport {
+   const speechTarget = target as SpeechWindow
+@@ -36,7 +47,7 @@ function providerError(event: { readonly error?: string }): SpeechProviderError
+     unsupported: 'Speech recognition is unsupported.',
+     'permission-denied': 'Microphone permission was denied. Allow access in browser settings and try again.',
+     'microphone-unavailable': 'The microphone is unavailable. Check the selected input device and try again.',
+-    'no-speech': 'No speech was detected. Resume or start listening again when ready.',
++    'no-speech': 'No speech was detected by the browser.',
+     network: 'The browser speech recognition service encountered a network error.',
+     'language-not-supported': 'The selected recognition language is not supported by this browser.',
+     aborted: 'Speech recognition was stopped.',
+@@ -78,16 +89,17 @@ export class BrowserSpeechProvider implements SpeechProvider {
+       const error: SpeechProviderError = { code: 'unsupported', message: this.support.reason ?? 'Speech recognition is unsupported.', recoverable: false }
+       handlers.onError?.(error); throw new Error(error.message)
+     }
+-    if (this.active) await this.terminate(this.active, 'abort')
++    if (this.active) await this.abortRun(this.active)
+     if (ticket !== this.startTicket) return
+     const speechTarget = this.target as SpeechWindow
+     const Constructor = speechTarget.SpeechRecognition ?? speechTarget.webkitSpeechRecognition!
+     const recognition = new Constructor()
+     let resolveEnd!: () => void
+     const ended = new Promise<void>((resolve) => { resolveEnd = resolve })
+-    const run: Run = { id: ++this.nextRunId, recognition, handlers, ended, resolveEnd, endNotified: false, interimIndexes: new Set() }
++    const run: Run = { id: ++this.nextRunId, recognition, handlers, ended, resolveEnd, interimIndexes: new Set(), phase: 'running', deadline: null }
+     this.active = run
+     const active = () => this.isActive(run)
++    const acceptsResults = () => active() && (run.phase === 'running' || run.phase === 'stopping')
+     const runId = `run-${run.id}`
+     const language = options?.language?.trim() || this.defaultLanguage
+     const retract = (index: number) => {
+@@ -98,12 +110,12 @@ export class BrowserSpeechProvider implements SpeechProvider {
+     recognition.continuous = options?.continuous ?? true
+     recognition.interimResults = options?.interimResults ?? true
+     recognition.lang = language
+-    recognition.onstart = () => { if (active()) handlers.onStatus?.('listening') }
++    recognition.onstart = () => { if (active() && run.phase === 'running') handlers.onStatus?.('listening') }
+     recognition.onresult = (event) => {
+-      if (!active()) return
++      if (!acceptsResults() || !Number.isSafeInteger(event.resultIndex) || event.resultIndex < 0) return
+       const now = Date.now()
+       for (const index of [...run.interimIndexes]) if (index >= event.results.length) retract(index)
+-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
++      for (let index = event.resultIndex; acceptsResults() && index < event.results.length; index += 1) {
+         const result = event.results[index]; const item = result[0]; const text = item?.transcript?.trim() ?? ''
+         if (!text) { retract(index); continue }
+         if (result.isFinal) run.interimIndexes.delete(index); else run.interimIndexes.add(index)
+@@ -121,15 +133,18 @@ export class BrowserSpeechProvider implements SpeechProvider {
+       }
+     }
+     recognition.onerror = (event) => {
+-      if (!active()) return
+-      if (event.error === 'aborted') return
+-      retractAll(); handlers.onError?.(providerError(event)); handlers.onStatus?.('error'); this.finishRun(run, false)
++      if (!acceptsResults()) return
++      retractAll()
++      handlers.onError?.(providerError(event))
++      if (active() && run.phase !== 'unconfirmed') void this.abortRun(run).catch(() => {})
+     }
+     recognition.onend = () => {
+       if (!active()) return
++      if (acceptsResults()) retractAll()
+       this.finishRun(run)
+     }
+     handlers.onStatus?.('starting')
++    if (!active() || run.phase !== 'running') return
+     try { recognition.start() } catch (error) {
+       if (active()) {
+         try { recognition.abort() } catch { /* service never started */ }
+@@ -140,50 +155,61 @@ export class BrowserSpeechProvider implements SpeechProvider {
+     }
+   }
+ 
+-  stop(): void {
++  stop(graceMs = STOP_GRACE_MS): void {
++    this.startTicket += 1
+     const run = this.active
+-    if (!run) return
++    if (!run || run.phase !== 'running') return
++    run.phase = 'stopping'
+     run.handlers.onStatus?.('stopping')
+     try { run.recognition.stop() } catch (error) {
+-      try { run.recognition.abort() } catch (abortError) {
+-        run.handlers.onError?.(cleanupError(`Speech recognition could not stop safely: ${error instanceof Error ? error.message : 'stop failed'}; abort also failed: ${abortError instanceof Error ? abortError.message : 'abort failed'}`))
+-        this.finishRun(run, false); return
+-      }
+-      run.handlers.onError?.(cleanupError(`Speech recognition stop failed; abort cleanup was attempted: ${error instanceof Error ? error.message : 'stop failed'}`))
+-      this.scheduleTerminationFallback(run)
++      void this.abortRun(run, error instanceof Error ? error.message : 'stop failed').catch(() => {})
++      return
++    }
++    if (this.isActive(run) && run.phase === 'stopping') {
++      run.deadline = setTimeout(() => { void this.abortRun(run).catch(() => {}) }, graceMs)
+     }
+   }
+ 
+-  abort(): void {
++  abort(): Promise<void> {
+     this.startTicket += 1
+-    const run = this.active
+-    if (!run) return
+-    try { run.recognition.abort() } catch (error) { run.handlers.onError?.(cleanupError(`Speech recognition abort failed: ${error instanceof Error ? error.message : 'abort failed'}`)); this.finishRun(run, false); return }
+-    this.scheduleTerminationFallback(run)
++    return this.active ? this.abortRun(this.active) : Promise.resolve()
+   }
+ 
+-  private async terminate(run: Run, method: 'stop' | 'abort'): Promise<void> {
++  private async abortRun(run: Run, stopFailure?: string): Promise<void> {
+     if (!this.isActive(run)) return
+-    if (method === 'stop') this.stop(); else {
+-      try { run.recognition.abort() } catch (error) { run.handlers.onError?.(cleanupError(`Speech recognition abort failed: ${error instanceof Error ? error.message : 'abort failed'}`)); this.finishRun(run, false); return }
+-      this.scheduleTerminationFallback(run)
++    if (run.phase === 'unconfirmed') throw run.terminationError
++    if (run.phase === 'aborting') return run.ended
++    run.phase = 'aborting'
++    if (run.deadline !== null) clearTimeout(run.deadline)
++    run.deadline = null
++    run.handlers.onStatus?.('stopping')
++    try {
++      run.recognition.abort()
++    } catch (error) {
++      if (!this.isActive(run)) return
++      const detail = error instanceof Error ? error.message : 'abort failed'
++      const message = stopFailure ? `Speech recognition could not stop safely: ${stopFailure}; abort also failed: ${detail}` : `Speech recognition abort failed: ${detail}`
++      run.phase = 'unconfirmed'
++      run.terminationError = new Error(message)
++      run.handlers.onStatus?.('termination-unconfirmed')
++      run.handlers.onError?.(cleanupError(message))
++      throw run.terminationError
+     }
+-    await Promise.race([run.ended, new Promise<void>((resolve) => setTimeout(resolve, TERMINATION_TIMEOUT_MS))])
+-    if (this.isActive(run)) this.finishRun(run, false)
+-  }
+-
+-  private scheduleTerminationFallback(run: Run): void {
+-    void Promise.race([run.ended, new Promise<void>((resolve) => setTimeout(resolve, TERMINATION_TIMEOUT_MS))]).then(() => { if (this.isActive(run)) this.finishRun(run, false) })
++    if (this.isActive(run)) {
++      run.deadline = setTimeout(() => this.finishRun(run), ABORT_GRACE_MS)
++      if (stopFailure) run.handlers.onError?.(cleanupError(`Speech recognition stop failed; abort was requested: ${stopFailure}`))
++    }
++    return run.ended
+   }
+ 
+   private finishRun(run: Run, notify = true): void {
+-    if (run.endNotified) return
+-    run.endNotified = true
+-    if (this.active?.id === run.id) this.active = null
++    if (!this.isActive(run)) return
++    if (run.deadline !== null) clearTimeout(run.deadline)
++    this.active = null
+     run.recognition.onresult = null; run.recognition.onerror = null; run.recognition.onend = null; run.recognition.onstart = null
+-    if (notify) { run.handlers.onEnd?.(); run.handlers.onStatus?.('stopped') }
+     run.resolveEnd()
++    if (notify) { run.handlers.onStatus?.('stopped'); run.handlers.onEnd?.() }
+   }
+ 
+-  private isActive(run: Run): boolean { return this.active?.id === run.id && !run.endNotified }
++  private isActive(run: Run): boolean { return this.active === run }
+ }
+diff --git a/src/features/speech/transcriptAdapter.ts b/src/features/speech/transcriptAdapter.ts
+index dcf5acd..1149c0a 100644
+--- a/src/features/speech/transcriptAdapter.ts
++++ b/src/features/speech/transcriptAdapter.ts
+@@ -4,6 +4,7 @@ import type { TranscriptEvent } from '../alignment'
+ export class TranscriptAdapter {
+   private readonly revisions = new Map<string, number>()
+   private readonly lastByResult = new Map<string, string>()
++  private readonly openInterims = new Map<string, ProviderSpeechEvent>()
+   private receiveSequence = 0
+ 
+   constructor(
+@@ -16,22 +17,37 @@ export class TranscriptAdapter {
+     this.defaultLanguage = language
+   }
+ 
+-  reset(): void { this.revisions.clear(); this.lastByResult.clear(); this.receiveSequence = 0 }
++  reset(): void { this.revisions.clear(); this.lastByResult.clear(); this.openInterims.clear(); this.receiveSequence = 0 }
++
++  retractInterims(): TranscriptEvent[] {
++    const retractions: TranscriptEvent[] = []
++    for (const interim of this.openInterims.values()) {
++      const event = this.adapt({ ...interim, text: '', kind: 'retract', confidence: undefined })
++      if (event) retractions.push(event)
++    }
++    return retractions
++  }
+ 
+   adapt(input: ProviderSpeechEvent): TranscriptEvent | null {
++    if (!Number.isSafeInteger(input.resultIndex) || input.resultIndex < 0) return null
+     const text = input.text.trim()
+     const provider = input.provider ?? this.provider
+     const segmentPrefix = provider === 'browser-speech' ? 'browser' : provider
+     const segmentId = `${segmentPrefix}-${input.runId}-result-${input.resultIndex}`
+     if (!text && input.kind !== 'retract') return null
+     const previous = this.lastByResult.get(segmentId)
+-    if (input.kind === 'retract' && (!previous || previous.startsWith('final:'))) return null
++    if (previous?.startsWith('final:') || (input.kind === 'retract' && !this.openInterims.has(segmentId))) return null
+     const revision = this.revisions.get(segmentId) ?? 0
+     if (previous === `${input.kind}:${text}`) return null
+     const nextRevision = previous === undefined ? revision : revision + 1
+     this.revisions.set(segmentId, nextRevision)
+     this.lastByResult.set(segmentId, `${input.kind}:${text}`)
++    if (input.kind === 'interim') this.openInterims.set(segmentId, input)
++    else this.openInterims.delete(segmentId)
+     const language = input.language ?? this.defaultLanguage
++    const confidence = typeof input.confidence === 'number' && Number.isFinite(input.confidence)
++      ? Math.max(0, Math.min(1, input.confidence)) : undefined
++    const timestamp = input.providerTimestampMs
+     return {
+       sessionId: this.sessionId,
+       segmentId,
+@@ -40,8 +56,8 @@ export class TranscriptAdapter {
+       text,
+       provider,
+       ...(language === undefined ? {} : { language }),
+-      ...(input.confidence === undefined ? {} : { recognitionConfidence: Math.max(0, Math.min(1, input.confidence)) }),
+-      ...(input.providerTimestampMs === undefined ? {} : { providerTimestampMs: input.providerTimestampMs }),
++      ...(confidence === undefined ? {} : { recognitionConfidence: confidence }),
++      ...(typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp >= 0 ? { providerTimestampMs: timestamp } : {}),
+       receiveSequence: this.receiveSequence++,
+     }
+   }
+diff --git a/src/features/speech/types.ts b/src/features/speech/types.ts
+index ab9d509..7fbc862 100644
+--- a/src/features/speech/types.ts
++++ b/src/features/speech/types.ts
+@@ -26,7 +26,7 @@ export type ProviderSpeechEvent = {
+   readonly providerTimestampMs?: number
+ }
+ 
+-export type SpeechProviderStatus = 'idle' | 'starting' | 'listening' | 'stopping' | 'stopped' | 'error'
++export type SpeechProviderStatus = 'idle' | 'starting' | 'listening' | 'stopping' | 'stopped' | 'error' | 'termination-unconfirmed'
+ export type SpeechProviderErrorCode =
+   | 'unsupported'
+   | 'permission-denied'
+@@ -55,6 +55,7 @@ export interface SpeechProvider {
+   readonly support: SpeechSupport
+   readonly id?: string
+   start(handlers: SpeechProviderHandlers, options?: SpeechProviderOptions): Promise<void>
+-  stop(): void
+-  abort(): void
++  stop(graceMs?: number): void
++  /** Return a promise when provider shutdown is asynchronous. */
++  abort(): void | Promise<void>
+ }
+diff --git a/tests/alignment/alignmentEngine.test.mjs b/tests/alignment/alignmentEngine.test.mjs
+index 7d0f144..4d1762f 100644
+--- a/tests/alignment/alignmentEngine.test.mjs
++++ b/tests/alignment/alignmentEngine.test.mjs
+@@ -121,14 +121,18 @@ test('handles stuttering, repeated words, sentence restarts, and extra speech wi
+ test('returns to a previous paragraph beyond 24 tokens and clears future confirmed skips', () => {
+   const p1 = 'Alpha bravo charlie delta echo foxtrot.'
+   const p2 = Array.from({ length: 30 }, (_, index) => `middle${index}`).join(' ') + '.'
+-  const p3 = 'Oscar papa quebec romeo.'
++  const p3 = 'Oscar papa quebec romeo sierra tango.'
+   const engine = engineFor(`${p1} ${p2} ${p3}`)
+   engine.ingest(event('Alpha bravo charlie', { segmentId: 's1' }))
+-  const skipped = engine.ingest(event('Oscar papa quebec romeo', { segmentId: 's2' }))
+-  assert.equal(skipped.committedCursor, 40)
+-  assert.ok(skipped.confirmedSkips.length > 0)
++  const pending = engine.ingest(event('Oscar papa quebec romeo', { segmentId: 's2' }))
++  assert.equal(pending.committedCursor, 3)
++  assert.equal(pending.tentativeCursor, 40)
++  assert.deepEqual(pending.confirmedSkips, [])
++  const skipped = engine.ingest(event('sierra tango', { segmentId: 's3' }))
++  assert.equal(skipped.committedCursor, 42)
++  assert.deepEqual(skipped.confirmedSkips, Array.from({ length: 33 }, (_, index) => index + 3))
+ 
+-  const resynced = engine.ingest(event('Alpha bravo charlie delta echo', { segmentId: 's3' }))
++  const resynced = engine.ingest(event('Alpha bravo charlie delta echo', { segmentId: 's4' }))
+   assert.equal(resynced.status, 'resyncing')
+   assert.equal(resynced.committedCursor, 5)
+   assert.deepEqual(resynced.confirmedSkips, [])
+@@ -200,3 +204,182 @@ test('does not commit when identical phrases exist in equidistant sections', ()
+   assert.equal(state.status, 'low-confidence')
+   assert.equal(state.committedCursor, 4)
+ })
++
++const scriptWords = (length) => Array.from({ length }, (_, index) => `word${index}`)
++const final = (engine, words, segmentId = 'long', metadata = {}) =>
++  engine.ingest(event(words.join(' '), { segmentId, ...metadata }))
++
++for (const length of [65, 100, 200, 400]) {
++  test(`commits an exact final segment of ${length} words`, () => {
++    const words = scriptWords(length + 15)
++    const engine = engineFor(words.join(' '))
++    const state = final(engine, words.slice(0, length))
++    assert.equal(state.committedCursor, length)
++    assert.equal(state.tentativeCursor, length)
++    assert.equal(state.alignmentConfidence, 1)
++    assert.deepEqual(state.confirmedSkips, [])
++    assert.equal(state.lastMatch.evidence.length, length)
++  })
++}
++
++test('matches repeated script words across long segments and retains skips exactly across chunk seams', () => {
++  const words = scriptWords(140)
++  for (const index of [6, 9, 31, 34, 65, 68, 85, 100]) words[index] = 'again'
++  const missing = [4, 32, 33, 67, 89]
++  const engine = engineFor(words.join(' '))
++  const state = final(engine, words.slice(0, 110).filter((_, index) => !missing.includes(index)))
++  assert.equal(state.committedCursor, 110)
++  assert.deepEqual(state.confirmedSkips, missing)
++  assert.equal(state.lastMatch.ambiguous, false)
++})
++
++test('an ambiguous later chunk leaves the committed cursor and skip list unchanged', () => {
++  const words = [...scriptWords(69), ...Array(35).fill('repeat'), 'finish']
++  const engine = engineFor(words.join(' '))
++  final(engine, [words[0], words[2]], 'opening')
++  const ambiguous = final(engine, words.slice(3, 103), 'ambiguous')
++  assert.equal(ambiguous.diagnostics.ambiguous, true)
++  assert.equal(ambiguous.committedCursor, 3)
++  assert.equal(ambiguous.tentativeCursor, 3)
++  assert.deepEqual(ambiguous.confirmedSkips, [1])
++  assert.equal(final(engine, words.slice(3, 69), 'corrected').committedCursor, 69)
++})
++
++test('a long final replaces a revised and retracted interim from its original position', () => {
++  const words = scriptWords(180)
++  const engine = engineFor(words.join(' '))
++  assert.equal(final(engine, words.slice(0, 80), 'live', { kind: 'interim' }).tentativeCursor, 80)
++  assert.equal(final(engine, words.slice(0, 66), 'live', { kind: 'interim', revision: 1 }).tentativeCursor, 66)
++  assert.equal(final(engine, [], 'live', { kind: 'retract', revision: 2 }).tentativeCursor, 0)
++  const finalized = final(engine, words.slice(0, 135), 'live', { revision: 3 })
++  assert.equal(finalized.committedCursor, 135)
++  assert.equal(finalized.tentativeCursor, 135)
++  assert.deepEqual(finalized.confirmedSkips, [])
++})
++
++test('consecutive long finals advance exactly from previously committed offsets', () => {
++  const words = scriptWords(800)
++  const engine = engineFor(words.join(' '))
++  for (const [start, end] of [[0, 100], [100, 300], [300, 700], [700, 765]]) {
++    const state = final(engine, words.slice(start, end), `seg-${start}`)
++    assert.equal(state.committedCursor, end)
++    assert.deepEqual(state.confirmedSkips, [])
++    assert.equal(state.lastMatch.evidence[0].scriptTokenIndex, start)
++    assert.equal(state.lastMatch.evidence.at(-1).scriptTokenIndex, end - 1)
++  }
++})
++
++for (const length of [1, 2, 3]) {
++  test(`a distant ${length}-word exact match cannot confirm a large jump by itself`, () => {
++    const words = scriptWords(90)
++    words[41] = 'the'
++    const engine = engineFor(words.join(' '))
++    const state = final(engine, words.slice(41, 41 + length))
++    assert.equal(state.committedCursor, 0)
++    assert.equal(state.tentativeCursor, length === 3 ? 44 : 0)
++    assert.deepEqual(state.confirmedSkips, [])
++    if (length === 3) assert.deepEqual(state.pendingSkips, Array.from({ length: 41 }, (_, index) => index))
++    else assert.deepEqual(state.pendingSkips, [])
++  })
++}
++
++test('corroborates a large jump with an independent contiguous final and confirms the exact skips', () => {
++  const words = scriptWords(90)
++  const engine = engineFor(words.join(' '))
++  final(engine, words.slice(0, 2), 'opening')
++  const pending = final(engine, words.slice(40, 43), 'jump')
++  assert.equal(pending.committedCursor, 2)
++  assert.equal(pending.tentativeCursor, 43)
++  assert.deepEqual(pending.confirmedSkips, [])
++  const interim = final(engine, words.slice(43, 45), 'following', { kind: 'interim' })
++  assert.equal(interim.committedCursor, 2)
++  assert.deepEqual(interim.confirmedSkips, [])
++  const accepted = final(engine, words.slice(43, 45), 'following', { revision: 1 })
++  assert.equal(accepted.committedCursor, 45)
++  assert.deepEqual(accepted.confirmedSkips, Array.from({ length: 38 }, (_, index) => index + 2))
++})
++
++test('requires four consecutive exact matches when a jump exceeds 48 tokens', () => {
++  const words = scriptWords(90)
++  const engine = engineFor(words.join(' '))
++  assert.equal(final(engine, words.slice(50, 53), 'three').tentativeCursor, 0)
++  assert.equal(final(engine, words.slice(50, 54), 'four').tentativeCursor, 54)
++  assert.deepEqual(engine.currentState.confirmedSkips, [])
++  assert.equal(final(engine, words.slice(54, 56), 'next').committedCursor, 56)
++  assert.deepEqual(engine.currentState.confirmedSkips, Array.from({ length: 50 }, (_, index) => index))
++})
++
++test('rejects a repeated distant phrase and preserves a subsequent legitimate small skip', () => {
++  const words = scriptWords(90)
++  words.splice(40, 4, 'go', 'go', 'go', 'go')
++  const engine = engineFor(words.join(' '))
++  const repeated = final(engine, ['go', 'go', 'go'], 'repeat')
++  assert.equal(repeated.diagnostics.ambiguous, true)
++  assert.equal(repeated.committedCursor, 0)
++  assert.deepEqual(repeated.confirmedSkips, [])
++  const local = final(engine, words.slice(2, 4), 'local')
++  assert.equal(local.committedCursor, 4)
++  assert.deepEqual(local.confirmedSkips, [0, 1])
++})
++
++test('a matching continuation near the committed cursor does not corroborate a distant jump', () => {
++  const words = scriptWords(90)
++  words.splice(43, 2, words[1], words[2])
++  const engine = engineFor(words.join(' '))
++  assert.equal(final(engine, words.slice(40, 43), 'jump').tentativeCursor, 43)
++  const state = final(engine, words.slice(1, 3), 'local-follows')
++  assert.equal(state.committedCursor, 3)
++  assert.deepEqual(state.confirmedSkips, [0])
++})
++
++test('waits for the missing sequence and applies a delayed arrival in order before timeout', (t) => {
++  t.mock.timers.enable({ apis: ['setTimeout'] })
++  const engine = engineFor('one two three four five')
++  const later = event('three four', { segmentId: 'later', receiveSequence: 1 })
++  const buffered = engine.ingest(later)
++  assert.deepEqual(buffered.diagnostics.sequenceGap, [0, 0])
++  assert.equal(buffered.committedCursor, 0)
++  assert.equal(engine.ingest(later).committedCursor, 0)
++  t.mock.timers.tick(499)
++  const state = engine.ingest(event('one two', { segmentId: 'first', receiveSequence: 0 }))
++  assert.equal(state.committedCursor, 4)
++  assert.deepEqual(state.confirmedSkips, [])
++  assert.equal(state.diagnostics.sequenceGap, null)
++  assert.equal(state.diagnostics.recoveredSequenceGap, null)
++  t.mock.timers.tick(500)
++  assert.equal(engine.currentState, state)
++})
++
++test('times out a sequence gap, keeps evidence in order, and leaves missing words unconfirmed', (t) => {
++  t.mock.timers.enable({ apis: ['setTimeout'] })
++  const recoveries = []
++  const engine = engineFor('one two three four five six seven eight', { onSequenceRecovery: (state) => recoveries.push(state) })
++  const invalid = engine.ingest(event('one two', { receiveSequence: Infinity }))
++  assert.match(invalid.diagnostics.message, /invalid-event/)
++  engine.ingest(event('five six', { segmentId: 'third', receiveSequence: 2 }))
++  engine.ingest(event('three four', { segmentId: 'second', receiveSequence: 1 }))
++  assert.deepEqual(engine.currentState.diagnostics.sequenceGap, [0, 0])
++  t.mock.timers.tick(500)
++  const state = engine.currentState
++  assert.equal(recoveries.length, 1)
++  assert.equal(recoveries[0], state)
++  assert.equal(state.committedCursor, 6)
++  assert.deepEqual(state.confirmedSkips, [])
++  assert.deepEqual(state.diagnostics.recoveredSequenceGap, [0, 0])
++  assert.equal(state.diagnostics.sequenceGap, null)
++  assert.deepEqual(engine.lifecycle.snapshot().segments.map((segment) => segment.receiveSequence), [1, 2])
++  assert.match(engine.ingest(event('one two', { receiveSequence: 0 })).diagnostics.message, /sequence-regression/)
++  assert.deepEqual(engine.currentState.confirmedSkips, [])
++  assert.deepEqual(final(engine, ['eight'], 'after-recovery', { receiveSequence: 3 }).confirmedSkips, [6])
++})
++
++test('sequence recovery is canceled by alignment reset', (t) => {
++  t.mock.timers.enable({ apis: ['setTimeout'] })
++  const engine = engineFor('one two three')
++  engine.ingest(event('two three', { receiveSequence: 1 }))
++  const reset = engine.reset()
++  t.mock.timers.tick(1000)
++  assert.equal(engine.currentState, reset)
++  assert.equal(reset.diagnostics.sequenceGap, null)
++  assert.equal(reset.diagnostics.recoveredSequenceGap, null)
++})
+diff --git a/tests/alignment/sequenceMatcher.test.mjs b/tests/alignment/sequenceMatcher.test.mjs
+index c9567aa..e82ce73 100644
+--- a/tests/alignment/sequenceMatcher.test.mjs
++++ b/tests/alignment/sequenceMatcher.test.mjs
+@@ -81,3 +81,14 @@ test('deduplicates identical alignment evidence from shifted window starts witho
+     ambiguous.candidates[1].evidence.map((item) => item.scriptTokenIndex).join(','),
+   )
+ })
++
++test('long matching preserves absolute script indices and original transcript offsets across chunks', () => {
++  const words = Array.from({ length: 240 }, (_, index) => `word${index}`)
++  const spoken = words.slice(73, 218).join('  ')
++  const result = matchTranscript(prepare(words.join(' ')), spoken, { cursor: 73 })
++  assert.equal(result.suggestedCursor, 218)
++  assert.equal(result.ambiguous, false)
++  assert.deepEqual(result.evidence.map((item) => item.transcriptWordIndex), words.slice(73, 218).map((_, index) => index))
++  assert.deepEqual(result.operations.map((item) => item.scriptTokenIndex), words.slice(73, 218).map((_, index) => 73 + index))
++  for (const word of result.transcript) assert.equal(spoken.slice(word.startOffset, word.endOffset), word.text)
++})
+diff --git a/tests/alignment/transcriptLifecycle.test.mjs b/tests/alignment/transcriptLifecycle.test.mjs
+index 7e2b088..1af3d97 100644
+--- a/tests/alignment/transcriptLifecycle.test.mjs
++++ b/tests/alignment/transcriptLifecycle.test.mjs
+@@ -174,3 +174,37 @@ test('freezes lifecycle arrays, tuples, events, and rejection diagnostics', () =
+   assert.ok(Object.isFrozen(rejection.rejectedBuffered[0]))
+   assert.throws(() => { rejection.rejectedBuffered[0].reason = 'stale-revision' })
+ })
++
++test('validates unsafe sequences and strips non-finite confidence without dropping the transcript', () => {
++  for (const receiveSequence of [-1, NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
++    assert.throws(() => validateTranscriptEvent(event({ receiveSequence })), /safe integer/)
++  }
++  for (const recognitionConfidence of [NaN, Infinity, -Infinity]) {
++    const sanitized = validateTranscriptEvent(event({ recognitionConfidence }))
++    assert.equal(sanitized.recognitionConfidence, undefined)
++    assert.equal(sanitized.text, 'hello')
++  }
++})
++
++test('duplicates at a different expected sequence consume the envelope without re-emitting', () => {
++  const lifecycle = new TranscriptLifecycle('session-1')
++  const first = event({ receiveSequence: 0 })
++  lifecycle.ingest(first)
++  lifecycle.ingest(event({ segmentId: 'third', receiveSequence: 2 }))
++  const duplicate = lifecycle.ingest({ ...first, receiveSequence: 1 })
++  assert.equal(duplicate.reason, 'duplicate-event')
++  assert.deepEqual(duplicate.emitted.map((item) => item.segmentId), ['third'])
++  assert.equal(duplicate.snapshot.expectedReceiveSequence, 3)
++})
++
++test('pending sequence capacity recovers the oldest gap and keeps buffered evidence', () => {
++  const lifecycle = new TranscriptLifecycle('session-1')
++  for (let sequence = 2; sequence < 33; sequence += 1) {
++    const buffered = lifecycle.ingest(event({ segmentId: `s-${sequence}`, receiveSequence: sequence }))
++    assert.ok(buffered.bufferedCount <= 31)
++  }
++  const recovered = lifecycle.ingest(event({ segmentId: 'last', receiveSequence: 33 }))
++  assert.deepEqual(recovered.recoveredSequenceGap, [0, 1])
++  assert.deepEqual(recovered.emitted.map((item) => item.receiveSequence), Array.from({ length: 32 }, (_, index) => index + 2))
++  assert.equal(recovered.bufferedCount, 0)
++})
+diff --git a/tests/phase3-reliability.test.mjs b/tests/phase3-reliability.test.mjs
+index d497c0d..d9024ed 100644
+--- a/tests/phase3-reliability.test.mjs
++++ b/tests/phase3-reliability.test.mjs
+@@ -69,7 +69,7 @@ class MockRecognition {
+   constructor() { this.active = false; this.aborted = false; this.stopped = false; MockRecognition.instances.push(this) }
+   start() { this.active = true; this.onstart?.() }
+   stop() { this.stopped = true }
+-  abort() { this.aborted = true }
++  abort() { this.aborted = true; this.active = false }
+   emitEnd() { this.active = false; this.onend?.() }
+   emitResult(text) { this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: text, confidence: 1 } }] }) }
+ }
+@@ -82,7 +82,7 @@ test('provider serializes replacement until delayed old recognizer end and fence
+   const received = []
+   await provider.start({ onResult: (event) => received.push(event) })
+   const replacement = provider.start({ onResult: (event) => received.push({ replacement: true, ...event }) })
+-  await new Promise((resolve) => setTimeout(resolve, 10))
++  await Promise.resolve()
+   assert.equal(MockRecognition.instances.length, 1)
+   MockRecognition.instances[0].emitResult('old')
+   MockRecognition.instances[0].emitEnd()
+@@ -90,18 +90,25 @@ test('provider serializes replacement until delayed old recognizer end and fence
+   assert.equal(MockRecognition.instances.length, 2)
+   MockRecognition.instances[0].emitResult('late old')
+   MockRecognition.instances[1].emitResult('new')
+-  assert.deepEqual(received.map((event) => event.text), ['old', 'new'])
++  assert.deepEqual(received.map((event) => event.text), ['new'])
+ })
+ 
+-test('provider recovers when replacement termination never arrives', async () => {
++test('provider recovers when replacement termination never arrives', async (t) => {
++  t.mock.timers.enable({ apis: ['setTimeout'] })
+   MockRecognition.instances.length = 0
+   const provider = new BrowserSpeechProvider(speechTarget())
+   await provider.start({ onResult: () => {} })
+-  await provider.start({ onResult: () => {} })
++  const replacement = provider.start({ onResult: () => {} })
++  await Promise.resolve()
++  assert.equal(MockRecognition.instances.length, 1)
++  assert.equal(MockRecognition.instances[0].aborted, true)
++  t.mock.timers.tick(350)
++  await replacement
+   assert.equal(MockRecognition.instances.length, 2)
+ })
+ 
+-test('provider attempts abort cleanup when stop throws and reports the failure', async () => {
++test('provider reports failed abort and blocks replacement until the old recognizer ends', async () => {
++  MockRecognition.instances.length = 0
+   class ThrowingRecognition extends MockRecognition {
+     stop() { throw new Error('stop exploded') }
+     abort() { throw new Error('abort exploded') }
+@@ -112,6 +119,12 @@ test('provider attempts abort cleanup when stop throws and reports the failure',
+   provider.stop()
+   assert.equal(errors.length, 1)
+   assert.match(errors[0].message, /abort also failed/i)
++  await assert.rejects(provider.start({ onResult: () => {} }), /abort also failed/i)
++  assert.equal(MockRecognition.instances.length, 1)
++  MockRecognition.instances[0].emitEnd()
++  await provider.start({ onResult: () => {} })
++  assert.equal(MockRecognition.instances.length, 2)
++  MockRecognition.instances[1].emitEnd()
+ })
+ 
+ test('graceful finish preserves a final event delivered before timeout and is idempotent', async () => {
+@@ -131,20 +144,24 @@ test('graceful finish preserves a final event delivered before timeout and is id
+   await controller.start()
+   const first = controller.finish(100)
+   const second = controller.finish(100)
+-  setTimeout(() => { provider.emitFinal('one two'); provider.emitEnd() }, 10)
++  provider.emitFinal('one two')
++  provider.emitEnd()
+   const snapshot = await first
+   assert.equal(first, second)
+   assert.equal(snapshot.alignment.committedCursor, 2)
+   assert.equal(snapshot.status, 'stopped')
+ })
+ 
+-test('graceful finish times out safely when provider never ends', async () => {
++test('graceful finish times out safely when provider never ends', async (t) => {
++  t.mock.timers.enable({ apis: ['setTimeout'] })
+   globalThis.window = { setInterval, clearInterval }
+   const { PresentationSessionController } = await load('src/features/presentation/usePresentationSession.ts')
+   const provider = { support: { supported: true, constructorName: 'test', reason: null }, async start(handlers) { this.handlers = handlers; handlers.onStatus?.('listening') }, stop() {}, abort() {} }
+   const controller = new PresentationSessionController('one two', 'session-timeout', provider)
+   await controller.start()
+-  const snapshot = await controller.finish(20)
++  const pending = controller.finish(20)
++  t.mock.timers.tick(20)
++  const snapshot = await pending
+   assert.equal(snapshot.status, 'stopped')
+ })
+ 
+@@ -170,7 +187,7 @@ test('configures recognition language, propagates to transcript events, and hand
+   controller.dispose()
+ })
+ 
+-test('abort cancels a pending serialized start and finish settles immediately when paused', async () => {
++test('abort cancels a pending serialized start and finish waits for paused recognition to end', async () => {
+   globalThis.window = { setInterval, clearInterval }
+   const { PresentationSessionController } = await load('src/features/presentation/usePresentationSession.ts')
+   MockRecognition.instances.length = 0
+@@ -178,7 +195,9 @@ test('abort cancels a pending serialized start and finish settles immediately wh
+   const start1 = provider.start({ onResult: () => {} })
+   await start1
+   const start2 = provider.start({ onResult: () => {} })
+-  provider.abort()
++  const aborting = provider.abort()
++  MockRecognition.instances[0].emitEnd()
++  await aborting
+   await start2
+   assert.equal(MockRecognition.instances.length, 1)
+ 
+@@ -187,9 +206,10 @@ test('abort cancels a pending serialized start and finish settles immediately wh
+   MockRecognition.instances[1].onstart?.()
+   controller.pause()
+   assert.equal(controller.snapshot.status, 'paused')
+-  const startedAt = Date.now()
+-  const finished = await controller.finish(1200)
+-  assert.ok(Date.now() - startedAt < 200)
++  const finishing = controller.finish()
++  assert.equal(controller.snapshot.status, 'stopping')
++  MockRecognition.instances[1].emitEnd()
++  const finished = await finishing
+   assert.equal(finished.status, 'stopped')
+   controller.dispose()
+ })
+@@ -208,5 +228,6 @@ test('classifies no-speech, network, and language-not-supported browser errors t
+     rec.onerror?.({ error: rawError })
+     assert.equal(errors[errors.length - 1].code, expectedCode)
+     assert.equal(errors[errors.length - 1].recoverable, expectedRecoverable)
++    rec.emitEnd()
+   }
+ })
+diff --git a/tests/phase3.lifecycle.test.mjs b/tests/phase3.lifecycle.test.mjs
+index f66493e..fa259e7 100644
+--- a/tests/phase3.lifecycle.test.mjs
++++ b/tests/phase3.lifecycle.test.mjs
+@@ -13,21 +13,41 @@ const { demoCursorAt, readingPieces, readingProgress } = studioModule
+ function fixture(text = 'one two three four five six') {
+   const instances = []
+   let throwOnStart = false
++  let throwOnAbort = false
+   class Recognition {
+     constructor() { instances.push(this) }
+-    start() { if (throwOnStart) throw new Error('start failed'); this.started = true }
++    start() {
++      if (throwOnStart) throw new Error('start failed')
++      assert.equal(instances.filter((rec) => rec.active).length, 0, 'another recognizer is already active')
++      this.active = true
++    }
+     stop() { this.stopped = true }
+-    abort() { this.aborted = true }
++    abort() {
++      this.aborted = true
++      if (throwOnAbort) throw new Error('abort failed')
++      this.active = false
++    }
+     emit(results, resultIndex = 0) {
+       this.onresult?.({ resultIndex, results: results.map(([text, isFinal = false]) => ({ isFinal, 0: { transcript: text, confidence: 1 } })) })
+     }
+     begin() { this.onstart?.() }
+-    end() { this.onend?.() }
++    end() { this.active = false; this.onend?.() }
+     error(code) { this.onerror?.({ error: code }) }
+   }
+   const provider = new BrowserSpeechProvider({ SpeechRecognition: Recognition })
+   const controller = new PresentationSessionController(text, 'session-1', provider)
+-  return { controller, provider, instances, failStart: () => { throwOnStart = true }, allowStart: () => { throwOnStart = false } }
++  return { controller, provider, instances, failStart: () => { throwOnStart = true }, allowStart: () => { throwOnStart = false }, failAbort: () => { throwOnAbort = true } }
++}
++
++function clock(t) {
++  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 10_000 })
++  return async (ms) => {
++    t.mock.timers.tick(ms)
++    // BrowserSpeechProvider schedules a serialized start on a microtask.
++    await Promise.resolve()
++    await Promise.resolve()
++    await Promise.resolve()
++  }
+ }
+ 
+ test('final speech survives pause and repeated resumed result-index zero', async () => {
+@@ -55,6 +75,7 @@ test('superseded callbacks cannot alter a restarted session', async () => {
+   const stale = { start: old.onstart, result: old.onresult, error: old.onerror, end: old.onend }
+   old.begin()
+   controller.pause()
++  old.end()
+   await controller.resume()
+   const newer = instances[1]
+   stale.start?.()
+@@ -102,6 +123,7 @@ test('shrinking only the last interim retains the earlier tentative result', asy
+   assert.equal(segments[1].text, 'three four')
+   assert.equal(controller.snapshot.alignment.committedCursor, 2)
+   assert.equal(controller.snapshot.alignment.tentativeCursor, 4)
++  assert.equal(controller.snapshot.alignment.lastMatch.transcript.map((word) => word.text).join(' '), 'three four')
+   controller.dispose()
+ })
+ 
+@@ -127,6 +149,7 @@ test('synchronous start failure cleans recognizer and resume reports error', asy
+   await controller.start()
+   instances[1].begin()
+   controller.pause()
++  instances[1].end()
+   failStart()
+   await controller.resume()
+   assert.equal(controller.snapshot.status, 'error')
+@@ -134,88 +157,256 @@ test('synchronous start failure cleans recognizer and resume reports error', asy
+   controller.dispose()
+ })
+ 
+-test('permission error, natural end, and restart preserve committed progress', async () => {
++test('unexpected end restarts on backoff and preserves committed progress and active duration', async (t) => {
++  const tick = clock(t)
+   const { controller, instances } = fixture()
+   await controller.start()
+   instances[0].begin()
+   instances[0].emit([['one two', true]])
++  await tick(2400)
+   instances[0].end()
+-  assert.equal(controller.snapshot.status, 'stopped')
+-  await controller.start()
++  assert.equal(controller.snapshot.status, 'reconnecting')
++  assert.equal(controller.snapshot.providerStatus, 'stopped')
++  await tick(499)
++  assert.equal(instances.length, 1)
++  await tick(1)
++  assert.equal(instances.length, 2)
++  assert.equal(controller.snapshot.status, 'reconnecting')
++  assert.equal(controller.snapshot.providerStatus, 'starting')
+   instances[1].begin()
+   instances[1].emit([['three four', true]])
+   assert.equal(controller.snapshot.alignment.committedCursor, 4)
+-  instances[1].error('not-allowed')
+-  assert.equal(controller.snapshot.status, 'error')
+-  assert.equal(controller.snapshot.error.code, 'permission-denied')
+-  assert.equal(instances[1].onresult, null)
++  await tick(1600)
++  controller.pause()
++  instances[1].end()
++  await tick(20_000)
++  assert.equal(controller.snapshot.elapsedSeconds, 4)
++  assert.equal(controller.snapshot.startedAt, 10_000)
++  assert.equal(instances.length, 2)
+   controller.dispose()
+ })
+ 
+-test('graceful stop accepts a final before end and reset clears progress', async () => {
++for (const [error, expected] of [['not-allowed', 'permission-denied'], ['language-not-supported', 'language-not-supported']]) {
++  test(`manual restart after ${expected} retains committed progress and elapsed time`, async (t) => {
++    const tick = clock(t)
++    const { controller, instances } = fixture()
++    await controller.start()
++    instances[0].begin()
++    instances[0].emit([['one two', true], ['three four']])
++    await tick(2100)
++    instances[0].error(error)
++    assert.equal(controller.snapshot.status, 'error')
++    assert.equal(controller.snapshot.error.code, expected)
++    assert.equal(controller.snapshot.alignment.committedCursor, 2)
++    assert.equal(controller.snapshot.alignment.tentativeCursor, 2)
++    assert.equal(instances[0].aborted, true)
++    await tick(20_000)
++    assert.equal(instances.length, 1)
++    assert.equal(instances[0].onresult, null)
++    await controller.start()
++    assert.equal(controller.snapshot.alignment.committedCursor, 2)
++    assert.equal(controller.snapshot.elapsedSeconds, 2)
++    assert.equal(controller.snapshot.startedAt, 10_000)
++    instances[1].begin()
++    instances[1].emit([['three four', true]])
++    assert.equal(controller.snapshot.alignment.committedCursor, 4)
++    assert.deepEqual(controller.engine.lifecycle.snapshot().sealedSegmentIds, ['browser-run-1-result-0', 'browser-run-2-result-0'])
++    controller.reset()
++    assert.equal(controller.snapshot.alignment.committedCursor, 0)
++    assert.deepEqual(controller.engine.lifecycle.snapshot().segments, [])
++    assert.equal(controller.snapshot.elapsedSeconds, 0)
++    assert.equal(controller.snapshot.startedAt, null)
++    await tick(10_000)
++    assert.equal(instances.length, 2)
++    controller.dispose()
++  })
++}
++
++for (const error of ['no-speech', 'network']) {
++  test(`${error} without onend aborts before reconnecting and ignores stale callbacks`, async (t) => {
++    const tick = clock(t)
++    const { controller, instances } = fixture()
++    await controller.start()
++    const old = instances[0]
++    old.begin()
++    old.emit([['one two', true]])
++    const stale = [old.onstart, old.onerror, old.onend, old.onresult]
++    old.error(error)
++    assert.equal(controller.snapshot.status, 'reconnecting')
++    assert.equal(controller.snapshot.providerStatus, 'stopping')
++    assert.equal(old.aborted, true)
++    await tick(349)
++    assert.equal(instances.length, 1)
++    await tick(1)
++    await tick(499)
++    assert.equal(instances.length, 1)
++    await tick(1)
++    assert.equal(instances.length, 2)
++    instances[1].begin()
++    stale[0]()
++    stale[1]({ error: 'not-allowed' })
++    stale[2]()
++    stale[3]({ resultIndex: 1, results: [{}, { isFinal: true, 0: { transcript: 'three four' } }] })
++    assert.equal(controller.snapshot.status, 'listening')
++    assert.equal(controller.snapshot.alignment.committedCursor, 2)
++    instances[1].emit([['three four', true]])
++    assert.equal(controller.snapshot.alignment.committedCursor, 4)
++    controller.dispose()
++  })
++}
++
++test('explicit finish accepts a final before end and reset clears progress', async () => {
+   const { controller, instances } = fixture()
+   await controller.start()
+   instances[0].begin()
+-  controller.stop()
++  const finishing = controller.finish()
+   assert.equal(instances[0].stopped, true)
+   assert.notEqual(instances[0].aborted, true)
+   instances[0].emit([['one two', true]])
+   instances[0].end()
+-  assert.equal(controller.snapshot.status, 'stopped')
+-  assert.equal(controller.snapshot.alignment.committedCursor, 2)
++  const finished = await finishing
++  assert.equal(finished.status, 'stopped')
++  assert.equal(finished.alignment.committedCursor, 2)
+   controller.reset()
+   assert.equal(controller.snapshot.alignment.committedCursor, 0)
+   controller.dispose()
+ })
+ 
+-test('active duration excludes pauses and stops at natural termination', async () => {
+-  const originalNow = Date.now
+-  let now = 10_000
+-  Date.now = () => now
+-  try {
++for (const [operation, status] of [['pause', 'paused'], ['stop', 'stopped']]) {
++  test(`${operation} fences late finals, aborts without onend, and never auto-restarts`, async (t) => {
++    const tick = clock(t)
+     const { controller, instances } = fixture()
+     await controller.start()
+-    instances[0].begin()
+-    now += 2_400
+-    controller.pause()
+-    assert.equal(controller.snapshot.elapsedSeconds, 2)
+-    now += 20_000
+-    instances[0].end()
+-    await controller.resume()
++    const old = instances[0]
++    old.begin()
++    old.emit([['one two', true], ['three four']])
++    assert.equal(controller.snapshot.alignment.tentativeCursor, 4)
++    const late = old.onresult
++    controller[operation]()
++    assert.equal(old.stopped, true)
++    assert.equal(controller.snapshot.providerStatus, 'stopping')
++    old.emit([['one two', true], ['three four', true]], 1)
++    assert.equal(controller.snapshot.alignment.committedCursor, 2)
++    assert.equal(controller.snapshot.alignment.tentativeCursor, 2)
++    await tick(999)
++    assert.notEqual(old.aborted, true)
++    await tick(1)
++    assert.equal(old.aborted, true)
++    assert.equal(controller.snapshot.providerStatus, 'stopping')
++    await tick(350)
++    assert.equal(controller.snapshot.status, status)
++    assert.equal(controller.snapshot.providerStatus, 'stopped')
++    late({ resultIndex: 1, results: [{}, { isFinal: true, 0: { transcript: 'three four' } }] })
++    await tick(20_000)
++    assert.equal(instances.length, 1)
++    assert.equal(controller.snapshot.alignment.committedCursor, 2)
++    await controller.start()
+     instances[1].begin()
+-    now += 1_600
+-    instances[1].end()
+-    assert.equal(controller.snapshot.elapsedSeconds, 4)
+-    now += 3_000
+-    assert.equal(controller.snapshot.elapsedSeconds, 4)
++    instances[1].emit([['three four', true]])
++    assert.equal(controller.snapshot.alignment.committedCursor, 4)
+     controller.dispose()
+-  } finally { Date.now = originalNow }
+-})
++  })
++}
+ 
+-test('rapid stop then start aborts the superseded recognizer', async () => {
++test('rapid stop and duplicate manual starts wait for the previous abort', async (t) => {
++  const tick = clock(t)
+   const { controller, instances } = fixture()
+   await controller.start()
+   instances[0].begin()
+   controller.stop()
+-  assert.equal(controller.snapshot.status, 'stopping')
+-  await controller.start()
++  const replacements = [controller.start(), controller.start()]
+   assert.equal(instances[0].aborted, true)
++  await tick(349)
++  assert.equal(instances.length, 1)
++  await tick(1)
++  await Promise.all(replacements)
++  assert.equal(instances.length, 2)
+   instances[1].begin()
+   assert.equal(controller.snapshot.status, 'listening')
+   controller.dispose()
+ })
+ 
+-test('graceful stop aborts after its bounded deadline when no end arrives', async () => {
+-  const { controller, instances } = fixture()
++test('reports unconfirmed shutdown when abort fails and waits for a real end before replacing', async (t) => {
++  const tick = clock(t)
++  const { controller, instances, failAbort } = fixture()
+   await controller.start()
+   instances[0].begin()
+-  controller.stop()
+-  await new Promise((resolve) => setTimeout(resolve, 1050))
+-  assert.equal(instances[0].aborted, true)
+-  assert.equal(controller.snapshot.status, 'stopped')
++  instances[0].emit([['one two', true]])
++  failAbort()
++  controller.pause()
++  await tick(1000)
++  assert.equal(controller.snapshot.status, 'paused')
++  assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
++  assert.equal(instances[0].active, true)
++  await controller.resume()
++  assert.equal(instances.length, 1)
++  assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
++  instances[0].end()
++  assert.equal(controller.snapshot.providerStatus, 'stopped')
++  await controller.start()
++  assert.equal(instances.length, 2)
++  assert.equal(controller.snapshot.alignment.committedCursor, 2)
++  instances[1].end()
++  controller.dispose()
++})
++
++test('backoff doubles to a four-second cap and stops after five retries without recognition activity', async (t) => {
++  const tick = clock(t)
++  const { controller, instances } = fixture()
++  await controller.start()
++  for (const [index, delay] of [500, 1000, 2000, 4000, 4000].entries()) {
++    instances[index].begin()
++    instances[index].end()
++    assert.equal(controller.snapshot.status, 'reconnecting')
++    await tick(delay - 1)
++    assert.equal(instances.length, index + 1)
++    await tick(1)
++    assert.equal(instances.length, index + 2)
++  }
++  instances[5].begin()
++  instances[5].end()
++  assert.equal(controller.snapshot.status, 'error')
++  assert.match(controller.snapshot.error.message, /five attempts/)
++  await tick(20_000)
++  assert.equal(instances.length, 6)
++  controller.dispose()
++})
++
++test('recognition activity resets the retry counter and backoff', async (t) => {
++  const tick = clock(t)
++  const { controller, instances } = fixture()
++  await controller.start()
++  instances[0].end()
++  await tick(500)
++  instances[1].end()
++  await tick(1000)
++  instances[2].begin()
++  instances[2].emit([['one two', true]])
++  instances[2].end()
++  await tick(499)
++  assert.equal(instances.length, 3)
++  await tick(1)
++  assert.equal(instances.length, 4)
++  assert.equal(controller.snapshot.alignment.committedCursor, 2)
+   controller.dispose()
+ })
+ 
++for (const operation of ['pause', 'stop', 'reset', 'dispose']) {
++  test(`${operation} cancels an already scheduled automatic restart`, async (t) => {
++    const tick = clock(t)
++    const { controller, instances } = fixture()
++    await controller.start()
++    instances[0].begin()
++    instances[0].end()
++    assert.equal(controller.snapshot.status, 'reconnecting')
++    controller[operation]()
++    await tick(20_000)
++    if (operation === 'dispose') await controller.start()
++    assert.equal(instances.length, 1)
++    controller.dispose()
++  })
++}
++
+ test('unsupported capability remains unsupported after stop and reset', async () => {
+   const provider = new BrowserSpeechProvider({})
+   const controller = new PresentationSessionController('one two', 'session-1', provider)
+diff --git a/tests/phase3.test.mjs b/tests/phase3.test.mjs
+index cd8b89f..88121b9 100644
+--- a/tests/phase3.test.mjs
++++ b/tests/phase3.test.mjs
+@@ -50,3 +50,16 @@ test('fake provider only emits while explicitly started', async () => {
+   provider.emit({ runId: 'fake-run', resultIndex: 1, text: 'ignored after stop', kind: 'final' })
+   assert.equal(events.length, 1)
+ })
++
++test('adapter strips non-finite numeric metadata and preserves contiguous receive sequences', () => {
++  const adapter = new TranscriptAdapter('session-1')
++  const raw = { runId: 'run', kind: 'final', text: 'hello' }
++  assert.equal(adapter.adapt({ ...raw, resultIndex: NaN, confidence: 1 }), null)
++  for (const [index, confidence] of [NaN, Infinity, -Infinity].entries()) {
++    const accepted = adapter.adapt({ ...raw, resultIndex: index, confidence, providerTimestampMs: confidence })
++    assert.equal(accepted.receiveSequence, index)
++    assert.equal(accepted.recognitionConfidence, undefined)
++    assert.equal(accepted.providerTimestampMs, undefined)
++    assert.equal(accepted.text, raw.text)
++  }
++})

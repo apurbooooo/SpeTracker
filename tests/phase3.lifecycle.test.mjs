@@ -13,21 +13,41 @@ const { demoCursorAt, readingPieces, readingProgress } = studioModule
 function fixture(text = 'one two three four five six') {
   const instances = []
   let throwOnStart = false
+  let throwOnAbort = false
   class Recognition {
     constructor() { instances.push(this) }
-    start() { if (throwOnStart) throw new Error('start failed'); this.started = true }
+    start() {
+      if (throwOnStart) throw new Error('start failed')
+      assert.equal(instances.filter((rec) => rec.active).length, 0, 'another recognizer is already active')
+      this.active = true
+    }
     stop() { this.stopped = true }
-    abort() { this.aborted = true }
+    abort() {
+      this.aborted = true
+      if (throwOnAbort) throw new Error('abort failed')
+      this.active = false
+    }
     emit(results, resultIndex = 0) {
       this.onresult?.({ resultIndex, results: results.map(([text, isFinal = false]) => ({ isFinal, 0: { transcript: text, confidence: 1 } })) })
     }
     begin() { this.onstart?.() }
-    end() { this.onend?.() }
+    end() { this.active = false; this.onend?.() }
     error(code) { this.onerror?.({ error: code }) }
   }
   const provider = new BrowserSpeechProvider({ SpeechRecognition: Recognition })
   const controller = new PresentationSessionController(text, 'session-1', provider)
-  return { controller, provider, instances, failStart: () => { throwOnStart = true }, allowStart: () => { throwOnStart = false } }
+  return { controller, provider, instances, failStart: () => { throwOnStart = true }, allowStart: () => { throwOnStart = false }, failAbort: () => { throwOnAbort = true } }
+}
+
+function clock(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 10_000 })
+  return async (ms) => {
+    t.mock.timers.tick(ms)
+    // BrowserSpeechProvider schedules a serialized start on a microtask.
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+  }
 }
 
 test('final speech survives pause and repeated resumed result-index zero', async () => {
@@ -55,6 +75,7 @@ test('superseded callbacks cannot alter a restarted session', async () => {
   const stale = { start: old.onstart, result: old.onresult, error: old.onerror, end: old.onend }
   old.begin()
   controller.pause()
+  old.end()
   await controller.resume()
   const newer = instances[1]
   stale.start?.()
@@ -102,6 +123,7 @@ test('shrinking only the last interim retains the earlier tentative result', asy
   assert.equal(segments[1].text, 'three four')
   assert.equal(controller.snapshot.alignment.committedCursor, 2)
   assert.equal(controller.snapshot.alignment.tentativeCursor, 4)
+  assert.equal(controller.snapshot.alignment.lastMatch.transcript.map((word) => word.text).join(' '), 'three four')
   controller.dispose()
 })
 
@@ -127,6 +149,7 @@ test('synchronous start failure cleans recognizer and resume reports error', asy
   await controller.start()
   instances[1].begin()
   controller.pause()
+  instances[1].end()
   failStart()
   await controller.resume()
   assert.equal(controller.snapshot.status, 'error')
@@ -134,87 +157,255 @@ test('synchronous start failure cleans recognizer and resume reports error', asy
   controller.dispose()
 })
 
-test('permission error, natural end, and restart preserve committed progress', async () => {
+test('unexpected end restarts on backoff and preserves committed progress and active duration', async (t) => {
+  const tick = clock(t)
   const { controller, instances } = fixture()
   await controller.start()
   instances[0].begin()
   instances[0].emit([['one two', true]])
+  await tick(2400)
   instances[0].end()
-  assert.equal(controller.snapshot.status, 'stopped')
-  await controller.start()
+  assert.equal(controller.snapshot.status, 'reconnecting')
+  assert.equal(controller.snapshot.providerStatus, 'stopped')
+  await tick(499)
+  assert.equal(instances.length, 1)
+  await tick(1)
+  assert.equal(instances.length, 2)
+  assert.equal(controller.snapshot.status, 'reconnecting')
+  assert.equal(controller.snapshot.providerStatus, 'starting')
   instances[1].begin()
   instances[1].emit([['three four', true]])
   assert.equal(controller.snapshot.alignment.committedCursor, 4)
-  instances[1].error('not-allowed')
-  assert.equal(controller.snapshot.status, 'error')
-  assert.equal(controller.snapshot.error.code, 'permission-denied')
-  assert.equal(instances[1].onresult, null)
+  await tick(1600)
+  controller.pause()
+  instances[1].end()
+  await tick(20_000)
+  assert.equal(controller.snapshot.elapsedSeconds, 4)
+  assert.equal(controller.snapshot.startedAt, 10_000)
+  assert.equal(instances.length, 2)
   controller.dispose()
 })
 
-test('graceful stop accepts a final before end and reset clears progress', async () => {
+for (const [error, expected] of [['not-allowed', 'permission-denied'], ['language-not-supported', 'language-not-supported']]) {
+  test(`manual restart after ${expected} retains committed progress and elapsed time`, async (t) => {
+    const tick = clock(t)
+    const { controller, instances } = fixture()
+    await controller.start()
+    instances[0].begin()
+    instances[0].emit([['one two', true], ['three four']])
+    await tick(2100)
+    instances[0].error(error)
+    assert.equal(controller.snapshot.status, 'error')
+    assert.equal(controller.snapshot.error.code, expected)
+    assert.equal(controller.snapshot.alignment.committedCursor, 2)
+    assert.equal(controller.snapshot.alignment.tentativeCursor, 2)
+    assert.equal(instances[0].aborted, true)
+    await tick(20_000)
+    assert.equal(instances.length, 1)
+    assert.equal(instances[0].onresult, null)
+    await controller.start()
+    assert.equal(controller.snapshot.alignment.committedCursor, 2)
+    assert.equal(controller.snapshot.elapsedSeconds, 2)
+    assert.equal(controller.snapshot.startedAt, 10_000)
+    instances[1].begin()
+    instances[1].emit([['three four', true]])
+    assert.equal(controller.snapshot.alignment.committedCursor, 4)
+    assert.deepEqual(controller.engine.lifecycle.snapshot().sealedSegmentIds, ['browser-run-1-result-0', 'browser-run-2-result-0'])
+    controller.reset()
+    assert.equal(controller.snapshot.alignment.committedCursor, 0)
+    assert.deepEqual(controller.engine.lifecycle.snapshot().segments, [])
+    assert.equal(controller.snapshot.elapsedSeconds, 0)
+    assert.equal(controller.snapshot.startedAt, null)
+    await tick(10_000)
+    assert.equal(instances.length, 2)
+    controller.dispose()
+  })
+}
+
+for (const error of ['no-speech', 'network']) {
+  test(`${error} without onend aborts before reconnecting and ignores stale callbacks`, async (t) => {
+    const tick = clock(t)
+    const { controller, instances } = fixture()
+    await controller.start()
+    const old = instances[0]
+    old.begin()
+    old.emit([['one two', true]])
+    const stale = [old.onstart, old.onerror, old.onend, old.onresult]
+    old.error(error)
+    assert.equal(controller.snapshot.status, 'reconnecting')
+    assert.equal(controller.snapshot.providerStatus, 'stopping')
+    assert.equal(old.aborted, true)
+    await tick(349)
+    assert.equal(instances.length, 1)
+    await tick(1)
+    await tick(499)
+    assert.equal(instances.length, 1)
+    await tick(1)
+    assert.equal(instances.length, 2)
+    instances[1].begin()
+    stale[0]()
+    stale[1]({ error: 'not-allowed' })
+    stale[2]()
+    stale[3]({ resultIndex: 1, results: [{}, { isFinal: true, 0: { transcript: 'three four' } }] })
+    assert.equal(controller.snapshot.status, 'listening')
+    assert.equal(controller.snapshot.alignment.committedCursor, 2)
+    instances[1].emit([['three four', true]])
+    assert.equal(controller.snapshot.alignment.committedCursor, 4)
+    controller.dispose()
+  })
+}
+
+test('explicit finish accepts a final before end and reset clears progress', async () => {
   const { controller, instances } = fixture()
   await controller.start()
   instances[0].begin()
-  controller.stop()
+  const finishing = controller.finish()
   assert.equal(instances[0].stopped, true)
   assert.notEqual(instances[0].aborted, true)
   instances[0].emit([['one two', true]])
   instances[0].end()
-  assert.equal(controller.snapshot.status, 'stopped')
-  assert.equal(controller.snapshot.alignment.committedCursor, 2)
+  const finished = await finishing
+  assert.equal(finished.status, 'stopped')
+  assert.equal(finished.alignment.committedCursor, 2)
   controller.reset()
   assert.equal(controller.snapshot.alignment.committedCursor, 0)
   controller.dispose()
 })
 
-test('active duration excludes pauses and stops at natural termination', async () => {
-  const originalNow = Date.now
-  let now = 10_000
-  Date.now = () => now
-  try {
+for (const [operation, status] of [['pause', 'paused'], ['stop', 'stopped']]) {
+  test(`${operation} fences late finals, aborts without onend, and never auto-restarts`, async (t) => {
+    const tick = clock(t)
     const { controller, instances } = fixture()
     await controller.start()
-    instances[0].begin()
-    now += 2_400
-    controller.pause()
-    assert.equal(controller.snapshot.elapsedSeconds, 2)
-    now += 20_000
-    instances[0].end()
-    await controller.resume()
+    const old = instances[0]
+    old.begin()
+    old.emit([['one two', true], ['three four']])
+    assert.equal(controller.snapshot.alignment.tentativeCursor, 4)
+    const late = old.onresult
+    controller[operation]()
+    assert.equal(old.stopped, true)
+    assert.equal(controller.snapshot.providerStatus, 'stopping')
+    old.emit([['one two', true], ['three four', true]], 1)
+    assert.equal(controller.snapshot.alignment.committedCursor, 2)
+    assert.equal(controller.snapshot.alignment.tentativeCursor, 2)
+    await tick(999)
+    assert.notEqual(old.aborted, true)
+    await tick(1)
+    assert.equal(old.aborted, true)
+    assert.equal(controller.snapshot.providerStatus, 'stopping')
+    await tick(350)
+    assert.equal(controller.snapshot.status, status)
+    assert.equal(controller.snapshot.providerStatus, 'stopped')
+    late({ resultIndex: 1, results: [{}, { isFinal: true, 0: { transcript: 'three four' } }] })
+    await tick(20_000)
+    assert.equal(instances.length, 1)
+    assert.equal(controller.snapshot.alignment.committedCursor, 2)
+    await controller.start()
     instances[1].begin()
-    now += 1_600
-    instances[1].end()
-    assert.equal(controller.snapshot.elapsedSeconds, 4)
-    now += 3_000
-    assert.equal(controller.snapshot.elapsedSeconds, 4)
+    instances[1].emit([['three four', true]])
+    assert.equal(controller.snapshot.alignment.committedCursor, 4)
     controller.dispose()
-  } finally { Date.now = originalNow }
-})
+  })
+}
 
-test('rapid stop then start aborts the superseded recognizer', async () => {
+test('rapid stop and duplicate manual starts wait for the previous abort', async (t) => {
+  const tick = clock(t)
   const { controller, instances } = fixture()
   await controller.start()
   instances[0].begin()
   controller.stop()
-  assert.equal(controller.snapshot.status, 'stopping')
-  await controller.start()
+  const replacements = [controller.start(), controller.start()]
   assert.equal(instances[0].aborted, true)
+  await tick(349)
+  assert.equal(instances.length, 1)
+  await tick(1)
+  await Promise.all(replacements)
+  assert.equal(instances.length, 2)
   instances[1].begin()
   assert.equal(controller.snapshot.status, 'listening')
   controller.dispose()
 })
 
-test('graceful stop aborts after its bounded deadline when no end arrives', async () => {
-  const { controller, instances } = fixture()
+test('reports unconfirmed shutdown when abort fails and waits for a real end before replacing', async (t) => {
+  const tick = clock(t)
+  const { controller, instances, failAbort } = fixture()
   await controller.start()
   instances[0].begin()
-  controller.stop()
-  await new Promise((resolve) => setTimeout(resolve, 1050))
-  assert.equal(instances[0].aborted, true)
-  assert.equal(controller.snapshot.status, 'stopped')
+  instances[0].emit([['one two', true]])
+  failAbort()
+  controller.pause()
+  await tick(1000)
+  assert.equal(controller.snapshot.status, 'paused')
+  assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
+  assert.equal(instances[0].active, true)
+  await controller.resume()
+  assert.equal(instances.length, 1)
+  assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
+  instances[0].end()
+  assert.equal(controller.snapshot.providerStatus, 'stopped')
+  await controller.start()
+  assert.equal(instances.length, 2)
+  assert.equal(controller.snapshot.alignment.committedCursor, 2)
+  instances[1].end()
   controller.dispose()
 })
+
+test('backoff doubles to a four-second cap and stops after five retries without recognition activity', async (t) => {
+  const tick = clock(t)
+  const { controller, instances } = fixture()
+  await controller.start()
+  for (const [index, delay] of [500, 1000, 2000, 4000, 4000].entries()) {
+    instances[index].begin()
+    instances[index].end()
+    assert.equal(controller.snapshot.status, 'reconnecting')
+    await tick(delay - 1)
+    assert.equal(instances.length, index + 1)
+    await tick(1)
+    assert.equal(instances.length, index + 2)
+  }
+  instances[5].begin()
+  instances[5].end()
+  assert.equal(controller.snapshot.status, 'error')
+  assert.match(controller.snapshot.error.message, /five attempts/)
+  await tick(20_000)
+  assert.equal(instances.length, 6)
+  controller.dispose()
+})
+
+test('recognition activity resets the retry counter and backoff', async (t) => {
+  const tick = clock(t)
+  const { controller, instances } = fixture()
+  await controller.start()
+  instances[0].end()
+  await tick(500)
+  instances[1].end()
+  await tick(1000)
+  instances[2].begin()
+  instances[2].emit([['one two', true]])
+  instances[2].end()
+  await tick(499)
+  assert.equal(instances.length, 3)
+  await tick(1)
+  assert.equal(instances.length, 4)
+  assert.equal(controller.snapshot.alignment.committedCursor, 2)
+  controller.dispose()
+})
+
+for (const operation of ['pause', 'stop', 'reset', 'dispose']) {
+  test(`${operation} cancels an already scheduled automatic restart`, async (t) => {
+    const tick = clock(t)
+    const { controller, instances } = fixture()
+    await controller.start()
+    instances[0].begin()
+    instances[0].end()
+    assert.equal(controller.snapshot.status, 'reconnecting')
+    controller[operation]()
+    await tick(20_000)
+    if (operation === 'dispose') await controller.start()
+    assert.equal(instances.length, 1)
+    controller.dispose()
+  })
+}
 
 test('unsupported capability remains unsupported after stop and reset', async () => {
   const provider = new BrowserSpeechProvider({})

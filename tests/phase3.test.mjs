@@ -50,3 +50,16 @@ test('fake provider only emits while explicitly started', async () => {
   provider.emit({ runId: 'fake-run', resultIndex: 1, text: 'ignored after stop', kind: 'final' })
   assert.equal(events.length, 1)
 })
+
+test('adapter strips non-finite numeric metadata and preserves contiguous receive sequences', () => {
+  const adapter = new TranscriptAdapter('session-1')
+  const raw = { runId: 'run', kind: 'final', text: 'hello' }
+  assert.equal(adapter.adapt({ ...raw, resultIndex: NaN, confidence: 1 }), null)
+  for (const [index, confidence] of [NaN, Infinity, -Infinity].entries()) {
+    const accepted = adapter.adapt({ ...raw, resultIndex: index, confidence, providerTimestampMs: confidence })
+    assert.equal(accepted.receiveSequence, index)
+    assert.equal(accepted.recognitionConfidence, undefined)
+    assert.equal(accepted.providerTimestampMs, undefined)
+    assert.equal(accepted.text, raw.text)
+  }
+})

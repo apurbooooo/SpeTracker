@@ -47,6 +47,7 @@ const CHOICE_DIAG = 1
 const CHOICE_INSERT = 2
 const DELETION_COST = 0.3
 const SUBSTITUTION_COST = 1.25
+const MAX_CHUNK_WORDS = 48
 
 function alignCandidate(
   document: ScriptDocument,
@@ -175,10 +176,56 @@ export interface MatcherOptions {
 export function matchTranscript(document: ScriptDocument, input: string | readonly TranscriptWord[], options: MatcherOptions = {}): MatchResult {
   const transcript = typeof input === 'string' ? tokenizeTranscript(input) : input
   const cursor = Math.max(0, Math.min(document.tokens.length, options.cursor ?? 0))
-  const windowBack = Math.max(1, options.windowBack ?? 24)
+  const windowForward = Math.max(1, options.windowForward ?? 64)
+  const chunkLimit = Math.min(MAX_CHUNK_WORDS, Math.max(1, Math.floor(windowForward * 0.75)))
+  if (transcript.length <= windowForward || document.tokens.length === 0) {
+    return matchWindow(document, transcript, cursor, options)
+  }
+
+  const chunkCount = Math.ceil(transcript.length / chunkLimit)
+  const chunks: MatchResult[] = []
+  let nextCursor = cursor
+  for (let chunk = 0; chunk < chunkCount; chunk += 1) {
+    const start = Math.floor(chunk * transcript.length / chunkCount)
+    const end = Math.floor((chunk + 1) * transcript.length / chunkCount)
+    const result = matchWindow(document, transcript.slice(start, end), nextCursor, chunk === 0 ? options : { ...options, windowBack: 0 })
+    const evidence = result.evidence.map((item) => ({ ...item, transcriptWordIndex: start + item.transcriptWordIndex }))
+    chunks.push({
+      ...result,
+      evidence,
+      operations: result.operations.map((item) => ({ ...item, transcriptWordIndex: item.transcriptWordIndex === null ? null : start + item.transcriptWordIndex })),
+      candidates: result.candidates.map((item) => ({
+        ...item,
+        evidence: item.evidence.map((match) => ({ ...match, transcriptWordIndex: start + match.transcriptWordIndex })),
+      })),
+    })
+    if (result.ambiguous || result.confidence === 0) break
+    nextCursor = result.suggestedCursor
+  }
+
+  const last = chunks[chunks.length - 1]
+  const validChain = !last.ambiguous && last.confidence > 0
+  return freeze({
+    transcript: [...transcript],
+    scriptRange: [chunks[0].scriptRange[0], last.scriptRange[1]],
+    suggestedCursor: validChain ? last.suggestedCursor : cursor,
+    score: chunks.reduce((sum, chunk) => sum + chunk.score, 0),
+    confidence: chunks.reduce((minimum, chunk) => Math.min(minimum, chunk.confidence), 1),
+    ambiguous: last.ambiguous,
+    candidates: last.candidates,
+    evidence: chunks.flatMap((chunk) => chunk.evidence),
+    operations: chunks.flatMap((chunk) => chunk.operations),
+    insertionCount: chunks.reduce((sum, chunk) => sum + chunk.insertionCount, 0),
+    deletionCount: chunks.reduce((sum, chunk) => sum + chunk.deletionCount, 0),
+    substitutionCount: chunks.reduce((sum, chunk) => sum + chunk.substitutionCount, 0),
+  })
+}
+
+function matchWindow(document: ScriptDocument, transcript: readonly TranscriptWord[], cursor: number, options: MatcherOptions): MatchResult {
+  const windowBack = Math.max(0, options.windowBack ?? 24)
   const windowForward = Math.max(1, options.windowForward ?? 64)
   const fillers = new Set(options.fillers ?? [...defaultFillers])
-  if (transcript.length === 0 || document.tokens.length === 0) {
+  if (transcript.length === 0 || document.tokens.length === 0 || cursor - windowBack >= document.tokens.length) {
     return freeze({ transcript: [...transcript], scriptRange: [cursor, cursor], suggestedCursor: cursor, score: 0, confidence: 0, ambiguous: false, candidates: [], evidence: [], operations: [], insertionCount: 0, deletionCount: 0, substitutionCount: 0 })
   }
 
