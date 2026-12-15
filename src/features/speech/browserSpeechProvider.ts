@@ -147,8 +147,7 @@ export class BrowserSpeechProvider implements SpeechProvider {
     if (!active() || run.phase !== 'running') return
     try { recognition.start() } catch (error) {
       if (active()) {
-        try { recognition.abort() } catch { /* service never started */ }
-        this.finishRun(run, false)
+        void this.abortRun(run).catch(() => {})
       }
       const failure = cleanupError(error instanceof Error ? error.message : 'Could not start speech recognition.')
       handlers.onError?.(failure); throw error
@@ -189,17 +188,25 @@ export class BrowserSpeechProvider implements SpeechProvider {
       if (!this.isActive(run)) return
       const detail = error instanceof Error ? error.message : 'abort failed'
       const message = stopFailure ? `Speech recognition could not stop safely: ${stopFailure}; abort also failed: ${detail}` : `Speech recognition abort failed: ${detail}`
-      run.phase = 'unconfirmed'
-      run.terminationError = new Error(message)
-      run.handlers.onStatus?.('termination-unconfirmed')
-      run.handlers.onError?.(cleanupError(message))
+      this.markTerminationUnconfirmed(run, message)
       throw run.terminationError
     }
     if (this.isActive(run)) {
-      run.deadline = setTimeout(() => this.finishRun(run), ABORT_GRACE_MS)
+      run.deadline = setTimeout(() => {
+        run.deadline = null
+        this.markTerminationUnconfirmed(run, 'Speech recognition termination was not confirmed after abort.')
+      }, ABORT_GRACE_MS)
       if (stopFailure) run.handlers.onError?.(cleanupError(`Speech recognition stop failed; abort was requested: ${stopFailure}`))
     }
     return run.ended
+  }
+
+  private markTerminationUnconfirmed(run: Run, message: string): void {
+    if (!this.isActive(run) || run.phase === 'unconfirmed') return
+    run.phase = 'unconfirmed'
+    run.terminationError = new Error(message)
+    run.handlers.onStatus?.('termination-unconfirmed')
+    run.handlers.onError?.(cleanupError(message))
   }
 
   private finishRun(run: Run, notify = true): void {

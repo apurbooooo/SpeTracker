@@ -25,7 +25,6 @@ function fixture(text = 'one two three four five six') {
     abort() {
       this.aborted = true
       if (throwOnAbort) throw new Error('abort failed')
-      this.active = false
     }
     emit(results, resultIndex = 0) {
       this.onresult?.({ resultIndex, results: results.map(([text, isFinal = false]) => ({ isFinal, 0: { transcript: text, confidence: 1 } })) })
@@ -143,8 +142,9 @@ test('synchronous start failure cleans recognizer and resume reports error', asy
   failStart()
   await controller.start()
   assert.equal(controller.snapshot.status, 'error')
-  assert.equal(instances[0].onresult, null)
   assert.equal(instances[0].aborted, true)
+  instances[0].end()
+  assert.equal(instances[0].onresult, null)
   allowStart()
   await controller.start()
   instances[1].begin()
@@ -153,6 +153,8 @@ test('synchronous start failure cleans recognizer and resume reports error', asy
   failStart()
   await controller.resume()
   assert.equal(controller.snapshot.status, 'error')
+  assert.notEqual(instances[2].onresult, null)
+  instances[2].end()
   assert.equal(instances[2].onresult, null)
   controller.dispose()
 })
@@ -202,6 +204,8 @@ for (const [error, expected] of [['not-allowed', 'permission-denied'], ['languag
     assert.equal(instances[0].aborted, true)
     await tick(20_000)
     assert.equal(instances.length, 1)
+    assert.notEqual(instances[0].onresult, null)
+    instances[0].end()
     assert.equal(instances[0].onresult, null)
     await controller.start()
     assert.equal(controller.snapshot.alignment.committedCursor, 2)
@@ -238,6 +242,11 @@ for (const error of ['no-speech', 'network']) {
     await tick(349)
     assert.equal(instances.length, 1)
     await tick(1)
+    assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
+    assert.equal(controller.snapshot.status, 'error')
+    assert.equal(instances.length, 1)
+    old.end()
+    assert.equal(controller.snapshot.providerStatus, 'stopped')
     await tick(499)
     assert.equal(instances.length, 1)
     await tick(1)
@@ -295,11 +304,13 @@ for (const [operation, status] of [['pause', 'paused'], ['stop', 'stopped']]) {
     assert.equal(controller.snapshot.providerStatus, 'stopping')
     await tick(350)
     assert.equal(controller.snapshot.status, status)
-    assert.equal(controller.snapshot.providerStatus, 'stopped')
+    assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
     late({ resultIndex: 1, results: [{}, { isFinal: true, 0: { transcript: 'three four' } }] })
     await tick(20_000)
     assert.equal(instances.length, 1)
     assert.equal(controller.snapshot.alignment.committedCursor, 2)
+    old.end()
+    assert.equal(controller.snapshot.providerStatus, 'stopped')
     await controller.start()
     instances[1].begin()
     instances[1].emit([['three four', true]])
@@ -319,12 +330,39 @@ test('rapid stop and duplicate manual starts wait for the previous abort', async
   await tick(349)
   assert.equal(instances.length, 1)
   await tick(1)
+  assert.equal(instances.length, 1)
   await Promise.all(replacements)
+  assert.equal(instances.length, 1)
+  instances[0].end()
+  await controller.start()
   assert.equal(instances.length, 2)
   instances[1].begin()
   assert.equal(controller.snapshot.status, 'listening')
   controller.dispose()
 })
+
+for (const operation of ['reset', 'dispose']) {
+  test(`${operation} remains safe when abort does not receive onend`, async (t) => {
+    const tick = clock(t)
+    const { controller, instances } = fixture()
+    await controller.start()
+    instances[0].begin()
+    controller[operation]()
+    await tick(350)
+    assert.equal(instances.length, 1)
+    assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
+    instances[0].end()
+    assert.equal(controller.snapshot.providerStatus, 'stopped')
+    if (operation === 'reset') {
+      await controller.start()
+      assert.equal(instances.length, 2)
+    } else {
+      await controller.start()
+      assert.equal(instances.length, 1)
+    }
+    controller.dispose()
+  })
+}
 
 test('reports unconfirmed shutdown when abort fails and waits for a real end before replacing', async (t) => {
   const tick = clock(t)

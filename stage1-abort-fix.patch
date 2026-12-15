@@ -1,0 +1,256 @@
+diff --git a/src/features/presentation/usePresentationSession.ts b/src/features/presentation/usePresentationSession.ts
+index 638892a..f64c33a 100644
+--- a/src/features/presentation/usePresentationSession.ts
++++ b/src/features/presentation/usePresentationSession.ts
+@@ -243,7 +243,10 @@ export class PresentationSessionController {
+   private completeRun(run: SessionRun, terminated = true): void {
+     if (terminated && this.unconfirmedRun === run) {
+       this.unconfirmedRun = null
+-      if (!this.run) this.update({ providerStatus: 'stopped' })
++      if (!this.run) {
++        this.update({ providerStatus: 'stopped' })
++        if ((run.intent === 'listen' || run.intent === 'failure') && (!run.failure || isRetryable(run.failure))) this.scheduleRetry(run.failure)
++      }
+     }
+     if (this.run !== run) return
+     this.run = null
+diff --git a/src/features/speech/browserSpeechProvider.ts b/src/features/speech/browserSpeechProvider.ts
+index 6747e20..308cc36 100644
+--- a/src/features/speech/browserSpeechProvider.ts
++++ b/src/features/speech/browserSpeechProvider.ts
+@@ -147,8 +147,7 @@ export class BrowserSpeechProvider implements SpeechProvider {
+     if (!active() || run.phase !== 'running') return
+     try { recognition.start() } catch (error) {
+       if (active()) {
+-        try { recognition.abort() } catch { /* service never started */ }
+-        this.finishRun(run, false)
++        void this.abortRun(run).catch(() => {})
+       }
+       const failure = cleanupError(error instanceof Error ? error.message : 'Could not start speech recognition.')
+       handlers.onError?.(failure); throw error
+@@ -189,19 +188,27 @@ export class BrowserSpeechProvider implements SpeechProvider {
+       if (!this.isActive(run)) return
+       const detail = error instanceof Error ? error.message : 'abort failed'
+       const message = stopFailure ? `Speech recognition could not stop safely: ${stopFailure}; abort also failed: ${detail}` : `Speech recognition abort failed: ${detail}`
+-      run.phase = 'unconfirmed'
+-      run.terminationError = new Error(message)
+-      run.handlers.onStatus?.('termination-unconfirmed')
+-      run.handlers.onError?.(cleanupError(message))
++      this.markTerminationUnconfirmed(run, message)
+       throw run.terminationError
+     }
+     if (this.isActive(run)) {
+-      run.deadline = setTimeout(() => this.finishRun(run), ABORT_GRACE_MS)
++      run.deadline = setTimeout(() => {
++        run.deadline = null
++        this.markTerminationUnconfirmed(run, 'Speech recognition termination was not confirmed after abort.')
++      }, ABORT_GRACE_MS)
+       if (stopFailure) run.handlers.onError?.(cleanupError(`Speech recognition stop failed; abort was requested: ${stopFailure}`))
+     }
+     return run.ended
+   }
+ 
++  private markTerminationUnconfirmed(run: Run, message: string): void {
++    if (!this.isActive(run) || run.phase === 'unconfirmed') return
++    run.phase = 'unconfirmed'
++    run.terminationError = new Error(message)
++    run.handlers.onStatus?.('termination-unconfirmed')
++    run.handlers.onError?.(cleanupError(message))
++  }
++
+   private finishRun(run: Run, notify = true): void {
+     if (!this.isActive(run)) return
+     if (run.deadline !== null) clearTimeout(run.deadline)
+diff --git a/tests/phase3-reliability.test.mjs b/tests/phase3-reliability.test.mjs
+index d9024ed..5ca16fd 100644
+--- a/tests/phase3-reliability.test.mjs
++++ b/tests/phase3-reliability.test.mjs
+@@ -69,7 +69,7 @@ class MockRecognition {
+   constructor() { this.active = false; this.aborted = false; this.stopped = false; MockRecognition.instances.push(this) }
+   start() { this.active = true; this.onstart?.() }
+   stop() { this.stopped = true }
+-  abort() { this.aborted = true; this.active = false }
++  abort() { this.aborted = true }
+   emitEnd() { this.active = false; this.onend?.() }
+   emitResult(text) { this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: text, confidence: 1 } }] }) }
+ }
+@@ -93,18 +93,47 @@ test('provider serializes replacement until delayed old recognizer end and fence
+   assert.deepEqual(received.map((event) => event.text), ['new'])
+ })
+ 
+-test('provider recovers when replacement termination never arrives', async (t) => {
++test('provider keeps replacement blocked when abort has no confirming end event', async (t) => {
+   t.mock.timers.enable({ apis: ['setTimeout'] })
+   MockRecognition.instances.length = 0
+   const provider = new BrowserSpeechProvider(speechTarget())
+-  await provider.start({ onResult: () => {} })
++  const statuses = []
++  const ends = []
++  await provider.start({ onResult: () => {}, onStatus: (status) => statuses.push(status), onEnd: () => ends.push('ended') })
+   const replacement = provider.start({ onResult: () => {} })
+   await Promise.resolve()
+   assert.equal(MockRecognition.instances.length, 1)
+   assert.equal(MockRecognition.instances[0].aborted, true)
+   t.mock.timers.tick(350)
++  await Promise.resolve()
++  assert.equal(MockRecognition.instances.length, 1)
++  assert.equal(statuses.at(-1), 'termination-unconfirmed')
++  assert.deepEqual(ends, [])
++  MockRecognition.instances[0].emitEnd()
+   await replacement
+   assert.equal(MockRecognition.instances.length, 2)
++  assert.deepEqual(ends, ['ended'])
++})
++
++test('successful abort resolves only on native end and repeated abort does not duplicate completion', async (t) => {
++  t.mock.timers.enable({ apis: ['setTimeout'] })
++  MockRecognition.instances.length = 0
++  const provider = new BrowserSpeechProvider(speechTarget())
++  const statuses = []
++  let endCount = 0
++  await provider.start({ onResult: () => {}, onStatus: (status) => statuses.push(status), onEnd: () => { endCount += 1 } })
++  const recognition = MockRecognition.instances[0]
++  const first = provider.abort()
++  const second = provider.abort()
++  assert.equal(recognition.aborted, true)
++  t.mock.timers.tick(350)
++  assert.equal(statuses.filter((status) => status === 'termination-unconfirmed').length, 1)
++  assert.equal(statuses.includes('stopped'), false)
++  assert.equal(endCount, 0)
++  recognition.emitEnd()
++  await Promise.all([first, second])
++  assert.equal(statuses.filter((status) => status === 'stopped').length, 1)
++  assert.equal(endCount, 1)
+ })
+ 
+ test('provider reports failed abort and blocks replacement until the old recognizer ends', async () => {
+@@ -115,13 +144,19 @@ test('provider reports failed abort and blocks replacement until the old recogni
+   }
+   const provider = new BrowserSpeechProvider({ SpeechRecognition: ThrowingRecognition })
+   const errors = []
+-  await provider.start({ onResult: () => {}, onError: (error) => errors.push(error) })
++  const statuses = []
++  let endCount = 0
++  await provider.start({ onResult: () => {}, onError: (error) => errors.push(error), onStatus: (status) => statuses.push(status), onEnd: () => { endCount += 1 } })
+   provider.stop()
+   assert.equal(errors.length, 1)
+   assert.match(errors[0].message, /abort also failed/i)
+   await assert.rejects(provider.start({ onResult: () => {} }), /abort also failed/i)
+   assert.equal(MockRecognition.instances.length, 1)
++  assert.equal(statuses.at(-1), 'termination-unconfirmed')
++  assert.equal(statuses.includes('stopped'), false)
++  assert.equal(endCount, 0)
+   MockRecognition.instances[0].emitEnd()
++  assert.equal(endCount, 1)
+   await provider.start({ onResult: () => {} })
+   assert.equal(MockRecognition.instances.length, 2)
+   MockRecognition.instances[1].emitEnd()
+diff --git a/tests/phase3.lifecycle.test.mjs b/tests/phase3.lifecycle.test.mjs
+index fa259e7..69820a4 100644
+--- a/tests/phase3.lifecycle.test.mjs
++++ b/tests/phase3.lifecycle.test.mjs
+@@ -25,7 +25,6 @@ function fixture(text = 'one two three four five six') {
+     abort() {
+       this.aborted = true
+       if (throwOnAbort) throw new Error('abort failed')
+-      this.active = false
+     }
+     emit(results, resultIndex = 0) {
+       this.onresult?.({ resultIndex, results: results.map(([text, isFinal = false]) => ({ isFinal, 0: { transcript: text, confidence: 1 } })) })
+@@ -143,8 +142,9 @@ test('synchronous start failure cleans recognizer and resume reports error', asy
+   failStart()
+   await controller.start()
+   assert.equal(controller.snapshot.status, 'error')
+-  assert.equal(instances[0].onresult, null)
+   assert.equal(instances[0].aborted, true)
++  instances[0].end()
++  assert.equal(instances[0].onresult, null)
+   allowStart()
+   await controller.start()
+   instances[1].begin()
+@@ -153,6 +153,8 @@ test('synchronous start failure cleans recognizer and resume reports error', asy
+   failStart()
+   await controller.resume()
+   assert.equal(controller.snapshot.status, 'error')
++  assert.notEqual(instances[2].onresult, null)
++  instances[2].end()
+   assert.equal(instances[2].onresult, null)
+   controller.dispose()
+ })
+@@ -202,6 +204,8 @@ for (const [error, expected] of [['not-allowed', 'permission-denied'], ['languag
+     assert.equal(instances[0].aborted, true)
+     await tick(20_000)
+     assert.equal(instances.length, 1)
++    assert.notEqual(instances[0].onresult, null)
++    instances[0].end()
+     assert.equal(instances[0].onresult, null)
+     await controller.start()
+     assert.equal(controller.snapshot.alignment.committedCursor, 2)
+@@ -238,6 +242,11 @@ for (const error of ['no-speech', 'network']) {
+     await tick(349)
+     assert.equal(instances.length, 1)
+     await tick(1)
++    assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
++    assert.equal(controller.snapshot.status, 'error')
++    assert.equal(instances.length, 1)
++    old.end()
++    assert.equal(controller.snapshot.providerStatus, 'stopped')
+     await tick(499)
+     assert.equal(instances.length, 1)
+     await tick(1)
+@@ -295,11 +304,13 @@ for (const [operation, status] of [['pause', 'paused'], ['stop', 'stopped']]) {
+     assert.equal(controller.snapshot.providerStatus, 'stopping')
+     await tick(350)
+     assert.equal(controller.snapshot.status, status)
+-    assert.equal(controller.snapshot.providerStatus, 'stopped')
++    assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
+     late({ resultIndex: 1, results: [{}, { isFinal: true, 0: { transcript: 'three four' } }] })
+     await tick(20_000)
+     assert.equal(instances.length, 1)
+     assert.equal(controller.snapshot.alignment.committedCursor, 2)
++    old.end()
++    assert.equal(controller.snapshot.providerStatus, 'stopped')
+     await controller.start()
+     instances[1].begin()
+     instances[1].emit([['three four', true]])
+@@ -319,13 +330,40 @@ test('rapid stop and duplicate manual starts wait for the previous abort', async
+   await tick(349)
+   assert.equal(instances.length, 1)
+   await tick(1)
++  assert.equal(instances.length, 1)
+   await Promise.all(replacements)
++  assert.equal(instances.length, 1)
++  instances[0].end()
++  await controller.start()
+   assert.equal(instances.length, 2)
+   instances[1].begin()
+   assert.equal(controller.snapshot.status, 'listening')
+   controller.dispose()
+ })
+ 
++for (const operation of ['reset', 'dispose']) {
++  test(`${operation} remains safe when abort does not receive onend`, async (t) => {
++    const tick = clock(t)
++    const { controller, instances } = fixture()
++    await controller.start()
++    instances[0].begin()
++    controller[operation]()
++    await tick(350)
++    assert.equal(instances.length, 1)
++    assert.equal(controller.snapshot.providerStatus, 'termination-unconfirmed')
++    instances[0].end()
++    assert.equal(controller.snapshot.providerStatus, 'stopped')
++    if (operation === 'reset') {
++      await controller.start()
++      assert.equal(instances.length, 2)
++    } else {
++      await controller.start()
++      assert.equal(instances.length, 1)
++    }
++    controller.dispose()
++  })
++}
++
+ test('reports unconfirmed shutdown when abort fails and waits for a real end before replacing', async (t) => {
+   const tick = clock(t)
+   const { controller, instances, failAbort } = fixture()

@@ -69,7 +69,7 @@ class MockRecognition {
   constructor() { this.active = false; this.aborted = false; this.stopped = false; MockRecognition.instances.push(this) }
   start() { this.active = true; this.onstart?.() }
   stop() { this.stopped = true }
-  abort() { this.aborted = true; this.active = false }
+  abort() { this.aborted = true }
   emitEnd() { this.active = false; this.onend?.() }
   emitResult(text) { this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: text, confidence: 1 } }] }) }
 }
@@ -93,18 +93,47 @@ test('provider serializes replacement until delayed old recognizer end and fence
   assert.deepEqual(received.map((event) => event.text), ['new'])
 })
 
-test('provider recovers when replacement termination never arrives', async (t) => {
+test('provider keeps replacement blocked when abort has no confirming end event', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   MockRecognition.instances.length = 0
   const provider = new BrowserSpeechProvider(speechTarget())
-  await provider.start({ onResult: () => {} })
+  const statuses = []
+  const ends = []
+  await provider.start({ onResult: () => {}, onStatus: (status) => statuses.push(status), onEnd: () => ends.push('ended') })
   const replacement = provider.start({ onResult: () => {} })
   await Promise.resolve()
   assert.equal(MockRecognition.instances.length, 1)
   assert.equal(MockRecognition.instances[0].aborted, true)
   t.mock.timers.tick(350)
+  await Promise.resolve()
+  assert.equal(MockRecognition.instances.length, 1)
+  assert.equal(statuses.at(-1), 'termination-unconfirmed')
+  assert.deepEqual(ends, [])
+  MockRecognition.instances[0].emitEnd()
   await replacement
   assert.equal(MockRecognition.instances.length, 2)
+  assert.deepEqual(ends, ['ended'])
+})
+
+test('successful abort resolves only on native end and repeated abort does not duplicate completion', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  MockRecognition.instances.length = 0
+  const provider = new BrowserSpeechProvider(speechTarget())
+  const statuses = []
+  let endCount = 0
+  await provider.start({ onResult: () => {}, onStatus: (status) => statuses.push(status), onEnd: () => { endCount += 1 } })
+  const recognition = MockRecognition.instances[0]
+  const first = provider.abort()
+  const second = provider.abort()
+  assert.equal(recognition.aborted, true)
+  t.mock.timers.tick(350)
+  assert.equal(statuses.filter((status) => status === 'termination-unconfirmed').length, 1)
+  assert.equal(statuses.includes('stopped'), false)
+  assert.equal(endCount, 0)
+  recognition.emitEnd()
+  await Promise.all([first, second])
+  assert.equal(statuses.filter((status) => status === 'stopped').length, 1)
+  assert.equal(endCount, 1)
 })
 
 test('provider reports failed abort and blocks replacement until the old recognizer ends', async () => {
@@ -115,13 +144,19 @@ test('provider reports failed abort and blocks replacement until the old recogni
   }
   const provider = new BrowserSpeechProvider({ SpeechRecognition: ThrowingRecognition })
   const errors = []
-  await provider.start({ onResult: () => {}, onError: (error) => errors.push(error) })
+  const statuses = []
+  let endCount = 0
+  await provider.start({ onResult: () => {}, onError: (error) => errors.push(error), onStatus: (status) => statuses.push(status), onEnd: () => { endCount += 1 } })
   provider.stop()
   assert.equal(errors.length, 1)
   assert.match(errors[0].message, /abort also failed/i)
   await assert.rejects(provider.start({ onResult: () => {} }), /abort also failed/i)
   assert.equal(MockRecognition.instances.length, 1)
+  assert.equal(statuses.at(-1), 'termination-unconfirmed')
+  assert.equal(statuses.includes('stopped'), false)
+  assert.equal(endCount, 0)
   MockRecognition.instances[0].emitEnd()
+  assert.equal(endCount, 1)
   await provider.start({ onResult: () => {} })
   assert.equal(MockRecognition.instances.length, 2)
   MockRecognition.instances[1].emitEnd()

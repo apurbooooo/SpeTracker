@@ -243,7 +243,10 @@ export class PresentationSessionController {
   private completeRun(run: SessionRun, terminated = true): void {
     if (terminated && this.unconfirmedRun === run) {
       this.unconfirmedRun = null
-      if (!this.run) this.update({ providerStatus: 'stopped' })
+      if (!this.run) {
+        this.update({ providerStatus: 'stopped' })
+        if ((run.intent === 'listen' || run.intent === 'failure') && (!run.failure || isRetryable(run.failure))) this.scheduleRetry(run.failure)
+      }
     }
     if (this.run !== run) return
     this.run = null
